@@ -138,6 +138,7 @@ class Order:
     short_id: str = ""
     args: list = field(default_factory=list)
     is_blacklisted: bool = False
+    raw: dict = field(default_factory=dict)
 
 
 OrderShortcut = Order
@@ -212,6 +213,7 @@ def order_from_api(item: dict, full: dict | None = None) -> Order:
         status=_text(data.get("status")),
         short_id=short_id,
         args=args,
+        raw=data,
     )
 
 

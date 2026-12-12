@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import inspect
 import logging
 import os
 import re
@@ -13,7 +14,7 @@ import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -63,6 +64,8 @@ _WEB_RICH_UPDATE_KEYS = (
     "postPaymentMessage",
     "goodsInstruction",
     "images",
+    "autoDelivery",
+    "instantDelivery",
 )
 _RETRYABLE_STARTUP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
@@ -338,6 +341,8 @@ class StarvellAccount:
                 post_payment_message=data.get("postPaymentMessage"),
                 delivery_time=data.get("deliveryTime"),
                 images=data.get("images"),
+                auto_delivery=bool(data.get("autoDelivery") or data.get("auto_delivery") or False),
+                instant_delivery=bool(data.get("instantDelivery") or data.get("instant_delivery") or False),
             )
             new_id = created.get("publicId")
             if new_id:
@@ -629,7 +634,23 @@ class PluginHost:
 
     def delete_all(self) -> None:
         for module, fn in self.handlers("BIND_TO_DELETE"):
-            self._safe(module, fn)
+            takes_arg = False
+            try:
+                sig = inspect.signature(fn)
+                for param in sig.parameters.values():
+                    if param.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
+                    ):
+                        takes_arg = True
+                        break
+            except (ValueError, TypeError):
+                takes_arg = False
+            if takes_arg:
+                self._safe(module, fn, self.cardinal)
+            else:
+                self._safe(module, fn)
 
 
 class StarvellCardinal:
@@ -752,6 +773,7 @@ class StarvellCardinal:
         self.stop_handlers: list[Any] = []
         self.VERSION = self.VERSION
         self.plugin_commands: dict[str, list[tuple[str, str]]] = {}
+        self._chat_busy_checkers: list[Callable[[str], bool]] = []
         self.host = PluginHost(self, plugins_dir)
 
     @staticmethod
@@ -1049,6 +1071,22 @@ class StarvellCardinal:
 
     def add_plugin_commands(self, *args, **kwargs):
         return None
+
+    def register_chat_busy_checker(self, fn: Callable[[str], bool]) -> None:
+        if callable(fn) and fn not in self._chat_busy_checkers:
+            self._chat_busy_checkers.append(fn)
+
+    def is_chat_handled_by_plugin(self, chat_id: str) -> bool:
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return False
+        for fn in list(self._chat_busy_checkers):
+            try:
+                if fn(cid):
+                    return True
+            except Exception as exc:
+                log.debug("chat_busy_checker error: %s", exc)
+        return False
 
     def load_plugins(self) -> list[str]:
         return self.host.load_all()

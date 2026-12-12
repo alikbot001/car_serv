@@ -447,12 +447,12 @@ class StarvellTGControl(
             f"💬 <b>Новое сообщение</b> · <code>{_esc(author)}</code>{bl_badge}\n\n"
             f"{_esc(_trim_text(msg_text, 1500, single_line=False))}"
         )
-        kb = InlineKeyboardMarkup(row_width=2)
-        kb.add(
+        kb = InlineKeyboardMarkup(row_width=3)
+        kb.row(
             _btn("💬 Ответить", f"sc:cr:{sid}", style="primary"),
             _btn("📜 История", f"sc:ch:{sid}"),
+            _btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"),
         )
-        kb.add(_btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"))
 
         for uid in list(self._get_admin_ids()):
             try:
@@ -517,8 +517,28 @@ class StarvellTGControl(
         rating = _safe_int(info.get("rating") or info.get("stars"), 0)
         stars_str = "⭐" * max(0, min(5, rating)) if rating > 0 else "—"
         buyer = str(info.get("buyer_username") or info.get("author") or "Покупатель")
-        order_id = str(info.get("order_id") or info.get("orderId") or "")
-        display_id = str(info.get("display_id") or info.get("short_id") or order_id or "—")
+        order_id = str(info.get("order_id") or info.get("orderId") or "").strip()
+        display_id = str(info.get("display_id") or info.get("short_id") or "").strip()
+        if not display_id or (len(display_id) == 36 and display_id.count("-") == 4):
+            raw = info.get("raw") if isinstance(info.get("raw"), dict) else {}
+            order_obj = raw.get("order") if isinstance(raw.get("order"), dict) else {}
+            target_id = display_id or order_id
+            if len(target_id) == 36 and target_id.count("-") == 4:
+                human_code = ""
+                for container in (raw, order_obj, info):
+                    for key in ("orderNumber", "number", "code"):
+                        val = container.get(key)
+                        if val is not None and str(val).strip():
+                            human_code = str(val).strip()
+                            break
+                    if human_code:
+                        break
+                if human_code:
+                    display_id = f"#{human_code.lstrip('#')}"
+                else:
+                    display_id = f"{target_id[:8]}…"
+            else:
+                display_id = target_id or "—"
         review_text = str(info.get("text") or info.get("content") or "").strip() or "Без текста"
 
         if auto_replied:

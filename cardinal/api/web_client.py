@@ -55,6 +55,16 @@ _CATEGORY_PRECISION_KEYS = (
     "maxDecimalPlaces",
     "priceScale",
 )
+_CATEGORY_AUTO_DELIVERY_KEYS = (
+    "autoDelivery",
+    "isAutoDeliveryEnabled",
+    "allowAutoDelivery",
+)
+_CATEGORY_INSTANT_DELIVERY_KEYS = (
+    "instantDelivery",
+    "isInstantDeliveryEnabled",
+    "allowInstantDelivery",
+)
 
 _DELIVERY_UNIT_MAP = {
     "м": "MINUTES",
@@ -348,6 +358,30 @@ def _fmt_clean_decimal(val: Decimal) -> str:
     if "." in s:
         s = s.rstrip("0").rstrip(".")
     return s or "0"
+
+
+def category_supports_auto_delivery(
+    category: dict[str, Any] | None,
+    *,
+    default_when_absent: bool = False,
+) -> bool:
+    if isinstance(category, dict):
+        for key in _CATEGORY_AUTO_DELIVERY_KEYS:
+            if key in category and category[key] is not None:
+                return bool(category[key])
+    return bool(default_when_absent)
+
+
+def category_supports_instant_delivery(
+    category: dict[str, Any] | None,
+    *,
+    default_when_absent: bool = False,
+) -> bool:
+    if isinstance(category, dict):
+        for key in _CATEGORY_INSTANT_DELIVERY_KEYS:
+            if key in category and category[key] is not None:
+                return bool(category[key])
+    return bool(default_when_absent)
 
 
 def _decimals_from_category(category: dict[str, Any] | None) -> int | None:
@@ -821,6 +855,8 @@ class StarvellWeb:
             "extraFeeRate": offer.get("extraFeeRate"),
             "availability": offer.get("availability"),
             "isActive": bool(offer.get("isActive")),
+            "autoDelivery": bool(offer.get("autoDelivery") or offer.get("isAutoDelivery") or False),
+            "instantDelivery": bool(offer.get("instantDelivery") or offer.get("isInstantDelivery") or False),
             "attributes": attributes,
             "optionIds": option_ids,
             "numericAttributes": numeric_attributes,
@@ -904,6 +940,10 @@ class StarvellWeb:
             self._category_not_found.pop(cid, None)
         return copy.deepcopy(cat)
 
+    def supports_auto_delivery(self, category_id: int, force: bool = False) -> bool:
+        cat = self.get_category_form(int(category_id), force=force)
+        return category_supports_auto_delivery(cat, default_when_absent=False)
+
     def get_category_schema(
         self,
         category_id: int,
@@ -955,6 +995,8 @@ class StarvellWeb:
             "offer_type": str(cat.get("offerType") or "STANDARD"),
             "is_brief_enabled": bool(cat.get("isBriefDescriptionEnabled", True)),
             "is_images_enabled": bool(cat.get("isOfferImagesEnabled", False)),
+            "supports_auto_delivery": category_supports_auto_delivery(cat),
+            "supports_instant_delivery": category_supports_instant_delivery(cat),
             "sub_categories": sub_categories,
             "basic_filters": basic_filters,
             "numeric_filters": numeric_filters,
@@ -1088,6 +1130,8 @@ class StarvellWeb:
                         "categoryId": cid,
                         "status": status.upper(),
                         "isActive": status.upper() == "ACTIVE",
+                        "autoDelivery": bool(o.get("autoDelivery") or o.get("isAutoDelivery") or False),
+                        "instantDelivery": bool(o.get("instantDelivery") or o.get("isInstantDelivery") or False),
                         "price": price_val,
                         "availability": o.get("availability"),
                         "briefDescription": rus.get("briefDescription") or "",
@@ -1191,6 +1235,10 @@ class StarvellWeb:
                             item["descriptions"] = detail["descriptions"]
                         if "isActive" in detail:
                             item["isActive"] = bool(detail["isActive"])
+                        if "autoDelivery" in detail:
+                            item["autoDelivery"] = bool(detail["autoDelivery"])
+                        if "instantDelivery" in detail:
+                            item["instantDelivery"] = bool(detail["instantDelivery"])
                         if detail.get("price") is not None:
                             detail_dec = _parse_decimal_price(detail["price"], default=Decimal("0"))
                             if detail_dec.is_finite():
@@ -1446,6 +1494,8 @@ class StarvellWeb:
             rus_desc["briefDescription"] = (clean_brief or brief_fallback).strip()[:BRIEF_DESCRIPTION_MAX]
         learned_dec = self._get_learned_price_decimals(cid)
         price_str = normalize_price_for_category(price, cat, category_id=cid, max_decimals=learned_dec)
+        effective_auto = bool(auto_delivery) and category_supports_auto_delivery(cat, default_when_absent=True)
+        effective_instant = bool(instant_delivery) and category_supports_instant_delivery(cat, default_when_absent=True)
         payload: dict[str, Any] = {
             "type": cat.get("offerType") or "LOT",
             "categoryId": cid,
@@ -1457,8 +1507,8 @@ class StarvellWeb:
             "tags": list(tags or []),
             "basicAttributes": basic_attributes,
             "numericAttributes": _normalize_numeric_attributes(numeric_attributes),
-            "instantDelivery": bool(instant_delivery),
-            "autoDelivery": bool(auto_delivery),
+            "instantDelivery": effective_instant,
+            "autoDelivery": effective_auto,
             "postPaymentMessage": clean_post_payment,
             "deliveryTime": _normalize_delivery_time(delivery_time),
             "descriptions": {"rus": rus_desc},
@@ -1547,6 +1597,27 @@ class StarvellWeb:
             payload["numericAttributes"] = _normalize_numeric_attributes(payload["numericAttributes"])
         if "deliveryTime" in payload:
             payload["deliveryTime"] = _normalize_delivery_time(payload["deliveryTime"])
+        if "auto_delivery" in payload:
+            raw_auto = payload.pop("auto_delivery")
+            if "autoDelivery" not in payload:
+                payload["autoDelivery"] = bool(raw_auto)
+        if "instant_delivery" in payload:
+            raw_instant = payload.pop("instant_delivery")
+            if "instantDelivery" not in payload:
+                payload["instantDelivery"] = bool(raw_instant)
+        if "autoDelivery" in payload and payload["autoDelivery"] is not None:
+            payload["autoDelivery"] = bool(payload["autoDelivery"])
+        if "instantDelivery" in payload and payload["instantDelivery"] is not None:
+            payload["instantDelivery"] = bool(payload["instantDelivery"])
+        if payload.get("autoDelivery") is True and cid is not None:
+            try:
+                cat_for_auto = cached_cat if cached_cat is not None else self.get_category_form(cid)
+            except Exception:
+                cat_for_auto = None
+            if not category_supports_auto_delivery(cat_for_auto, default_when_absent=True):
+                payload.pop("autoDelivery", None)
+                if not payload:
+                    return {}
         try:
             res = self._post(f"/offers/{pid}/partial-update", payload)
             self.invalidate_offers_cache(cid)

@@ -13,6 +13,32 @@ from cardinal.core.compat import MessageTypes
 
 log = logging.getLogger("starvell.features")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_DOLLAR_REVIEW_RE = re.compile(r"\$(username|order_id|rating)\b")
+_DOLLAR_MSG_RE = re.compile(r"\$(username)\b")
+
+_AUTODELIVERY_CONFIRM_TOKENS: frozenset[str] = frozenset({
+    "+",
+    "-",
+    "да",
+    "нет",
+    "yes",
+    "no",
+    "ок",
+    "ok",
+    "подтверждаю",
+    "отмена",
+})
+_TG_USERNAME_RE = re.compile(r"^@[A-Za-z0-9_]{3,64}$")
+_AUTODELIVERY_URL_MARKERS: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "t.me/",
+    "vk.com/",
+    "youtube.com/",
+    "youtu.be/",
+    "tiktok.com/",
+    "instagram.com/",
+)
 
 DEFAULT_KV: dict[str, str] = {
     "auto_reply": "0",
@@ -41,12 +67,17 @@ class _SafeFormatDict(dict):
 
 
 def _render_review_template(template: str, *, username: str, order_id: str, rating: int) -> str:
+    normalized = (
+        _DOLLAR_REVIEW_RE.sub(lambda m: "{" + m.group(1) + "}", template)
+        if "$" in template
+        else template
+    )
     ctx = _SafeFormatDict(username=username, order_id=order_id, rating=rating)
     try:
-        return template.format_map(ctx)
+        return normalized.format_map(ctx)
     except ValueError:
         return (
-            template
+            normalized
             .replace("{username}", str(username))
             .replace("{order_id}", str(order_id))
             .replace("{rating}", str(rating))
@@ -54,13 +85,31 @@ def _render_review_template(template: str, *, username: str, order_id: str, rati
 
 
 def _render_message_template(template: str, *, username: str) -> str:
-    if "{username}" not in template:
+    if "{username}" not in template and "$username" not in template:
         return template
+    normalized = _DOLLAR_MSG_RE.sub("{username}", template) if "$username" in template else template
     ctx = _SafeFormatDict(username=username)
     try:
-        return template.format_map(ctx)
+        return normalized.format_map(ctx)
     except ValueError:
-        return template.replace("{username}", str(username))
+        return normalized.replace("{username}", str(username))
+
+
+def _is_autodelivery_flow_message(text: str) -> bool:
+    """Возвращает True, если сообщение является токеном/вводом автовыдачи или командой бота."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _AUTODELIVERY_CONFIRM_TOKENS:
+        return True
+    if cleaned[0] in ("!", "/"):
+        return True
+    if _TG_USERNAME_RE.match(cleaned):
+        return True
+    if any(marker in low for marker in _AUTODELIVERY_URL_MARKERS):
+        return True
+    return False
 
 
 SYSTEM_AUTHORS: frozenset[str] = frozenset({
@@ -91,6 +140,35 @@ class FeatureEngine:
         self.cardinal = cardinal
         self._err_lock = threading.Lock()
         self._err_last_ts: dict[tuple[str, str], float] = {}
+        self._order_chat_lock = threading.Lock()
+        self._recent_order_chats: dict[str, float] = {}
+
+    def mark_chat_order_active(self, chat_id: str, ttl_sec: float = 1800.0) -> None:
+        key = str(chat_id or "").strip()
+        if not key:
+            return
+        now = time.monotonic()
+        expires_at = now + max(0.0, float(ttl_sec))
+        with self._order_chat_lock:
+            if len(self._recent_order_chats) > 512:
+                expired = [k for k, exp in self._recent_order_chats.items() if exp <= now]
+                for k in expired:
+                    self._recent_order_chats.pop(k, None)
+            self._recent_order_chats[key] = expires_at
+
+    def is_chat_order_active(self, chat_id: str) -> bool:
+        key = str(chat_id or "").strip()
+        if not key:
+            return False
+        now = time.monotonic()
+        with self._order_chat_lock:
+            exp = self._recent_order_chats.get(key)
+            if exp is None:
+                return False
+            if exp <= now:
+                self._recent_order_chats.pop(key, None)
+                return False
+            return True
 
     def init_defaults(self) -> None:
         store = self.cardinal.store
@@ -106,8 +184,14 @@ class FeatureEngine:
     # ------------------------------------------------------------------ заказы
     def handle_order(self, order: Any) -> None:
         store = self.cardinal.store
-        buyer_id = str(getattr(order, "buyer_id", "") or "")
+        buyer_id = str(getattr(order, "buyer_id", "") or "").strip()
         buyer_username = str(getattr(order, "buyer_username", "") or "")
+        order_chat_id = str(getattr(order, "chat_id", "") or "").strip()
+        if order_chat_id:
+            self.mark_chat_order_active(order_chat_id)
+        if buyer_id:
+            self.mark_chat_order_active(f"buyer:{buyer_id}")
+
         is_bl = store.is_blacklisted(buyer_id, buyer_username)
         try:
             order.is_blacklisted = is_bl
@@ -239,7 +323,7 @@ class FeatureEngine:
     def handle_message(self, message: Any, chat: Any = None) -> None:
         store = self.cardinal.store
         is_system = _is_system_message(getattr(message, "type", None))
-        author_id = str(getattr(message, "author_id", "") or "")
+        author_id = str(getattr(message, "author_id", "") or "").strip()
         author = str(getattr(message, "author", "") or "")
         is_system_author = _is_system_author(author)
         blacklisted = store.is_blacklisted(author_id, author)
@@ -273,24 +357,45 @@ class FeatureEngine:
                             log.warning("auto_responder err: %s", exc)
 
             if not responder_replied and store.get("auto_reply") == "1":
-                tpl = (store.get("auto_reply_text") or "").strip()
-                if tpl:
-                    buyer_key = author_id or str(getattr(message, "chat_id", "") or "")
-                    last_ts = store.get_greeting_ts(buyer_key)
+                msg_text = str(getattr(message, "text", "") or "")
+                msg_chat_id = str(getattr(message, "chat_id", "") or "").strip()
+                plugin_checker = getattr(self.cardinal, "is_chat_handled_by_plugin", None)
+                plugin_busy = False
+                if callable(plugin_checker) and msg_chat_id:
                     try:
-                        cooldown = int(store.get("greeting_cooldown_sec") or "86400")
-                    except ValueError:
-                        cooldown = 86400
-                    now_ts = int(time.time())
-                    if last_ts == 0 or (cooldown > 0 and now_ts - last_ts >= cooldown):
-                        rendered = _render_message_template(tpl, username=author or "покупатель")
+                        plugin_busy = bool(plugin_checker(msg_chat_id))
+                    except Exception as exc:
+                        log.debug("is_chat_handled_by_plugin(%s) error: %s", msg_chat_id, exc)
+                skip_auto_reply = (
+                    _is_autodelivery_flow_message(msg_text)
+                    or self.is_chat_order_active(msg_chat_id)
+                    or (bool(author_id) and self.is_chat_order_active(f"buyer:{author_id}"))
+                    or plugin_busy
+                )
+                if not skip_auto_reply:
+                    tpl = (store.get("auto_reply_text") or "").strip()
+                    if tpl:
+                        buyer_key = author_id or msg_chat_id
+                        last_ts = store.get_greeting_ts(buyer_key)
                         try:
-                            self.cardinal.send_message(message.chat_id, rendered)
-                            store.record_greeting(buyer_key, str(message.chat_id), now_ts)
-                        except Exception as exc:
-                            log.warning("auto_reply err: %s", exc)
+                            cooldown = int(store.get("greeting_cooldown_sec") or "86400")
+                        except ValueError:
+                            cooldown = 86400
+                        now_ts = int(time.time())
+                        if last_ts == 0 or (cooldown > 0 and now_ts - last_ts >= cooldown):
+                            rendered = _render_message_template(tpl, username=author or "покупатель")
+                            try:
+                                self.cardinal.send_message(message.chat_id, rendered)
+                                store.record_greeting(buyer_key, str(message.chat_id), now_ts)
+                            except Exception as exc:
+                                log.warning("auto_reply err: %s", exc)
 
-        if store.get("notify_messages", "1") == "1":
+        has_content = (
+            bool(str(getattr(message, "text", "") or "").strip())
+            or bool(getattr(message, "image_link", None))
+            or bool(getattr(message, "images", None))
+        )
+        if not is_system and not is_system_author and has_content and store.get("notify_messages", "1") == "1":
             tg_ui = getattr(self.cardinal, "tg_ui", None)
             if tg_ui is not None and hasattr(tg_ui, "notify_new_message"):
                 try:
