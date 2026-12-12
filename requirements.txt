@@ -1,0 +1,4 @@
+# Starvell Cardinal v3.0.0 — минимальные зависимости ядра (Core Only)
+requests>=2.31.0
+pyTelegramBotAPI>=4.16.0
+Pillow>=10.0.0

@@ -1,0 +1,622 @@
+"""FunPay-совместимый слой: объекты и заглушки модулей.
+
+Плагины FunPay Cardinal на уровне модуля делают импорты вида
+``from FunPayAPI.updater.events import NewOrderEvent`` / ``from cardinal import Cardinal``
+/ ``import telebot`` / ``from tg_bot import CBT``. Чтобы их файлы грузились без правок,
+устанавливаем такие же модули-заглушки, а данные отдаём в тех же полях, что ждут плагины.
+"""
+from __future__ import annotations
+
+import functools
+import logging
+import sys
+import threading
+import types
+from dataclasses import dataclass, field
+from typing import Any
+
+log = logging.getLogger("starvell.compat")
+
+_SAFE_TG_SEND_KWARGS = frozenset({
+    "parse_mode",
+    "disable_web_page_preview",
+    "disable_notification",
+    "protect_content",
+    "reply_to_message_id",
+})
+
+
+# --------------------------------------------------------------- типы данных
+@dataclass
+class Lot:
+    id: str
+    title: str = ""
+    description: str = ""
+    price: float = 0.0
+    amount: int = 1
+    subcategory_id: Any = None
+    active: bool = True
+
+    def __str__(self) -> str:
+        return self.description or self.title
+
+
+class LotFields:
+    """Аналог FunPayAPI.types.LotFields: контейнер полей лота."""
+
+    def __init__(self, lot_id: Any = 0, fields: dict | None = None, subcategory: Any = None,
+                 currency: Any = None, *args, **kwargs):
+        self.id = lot_id
+        self.fields = dict(fields or {})
+        self.subcategory = subcategory
+        self.currency = currency
+
+    def __getitem__(self, key):
+        return self.fields[key]
+
+    def __setitem__(self, key, value):
+        self.fields[key] = value
+
+    def __iter__(self):
+        return iter(self.fields.items())
+
+    def __contains__(self, key):
+        return key in self.fields
+
+    def get(self, key, default=None):
+        return self.fields.get(key, default)
+
+    def __repr__(self) -> str:
+        return f"LotFields(id={self.id!r}, fields={list(self.fields)[:6]})"
+
+
+class MessageTypes:
+    NON_SYSTEM = "non_system"
+    SYSTEM = "system"
+    ORDER_PURCHASED = "order_purchased"
+
+
+class SubCategoryTypes:
+    COMMON = "common"
+    CURRENCY = "currency"
+
+
+class Currency:
+    RUB = "RUB"
+    USD = "USD"
+    EUR = "EUR"
+
+
+class OrderStatuses:
+    PAID = "CREATED"
+    CLOSED = "COMPLETED"
+    REFUNDED = "REFUNDED"
+    CANCELLED = "CANCELLED"
+    CREATED = "CREATED"
+    COMPLETED = "COMPLETED"
+
+
+@dataclass
+class Message:
+    id: str
+    chat_id: str
+    author: str = ""
+    author_id: str = ""
+    text: str = ""
+    type: Any = MessageTypes.NON_SYSTEM
+    images: list = field(default_factory=list)
+
+    @property
+    def chat_name(self) -> str:
+        return self.author
+
+
+@dataclass
+class ChatShortcut:
+    id: str
+    name: str = ""
+    last_message_id: str | None = None
+    unread: int = 0
+    participants: list = field(default_factory=list)
+    looking_offer: Any = None
+
+
+@dataclass
+class Order:
+    id: str
+    description: str = ""
+    title: str = ""
+    buyer_username: str = ""
+    buyer_id: str = ""
+    chat_id: str | None = None
+    price: float = 0.0
+    amount: int = 1
+    lot_id: str = ""
+    currency: str = "RUB"
+    html: str = ""
+    status: str = ""
+    short_id: str = ""
+    args: list = field(default_factory=list)
+    is_blacklisted: bool = False
+
+
+OrderShortcut = Order
+
+
+class NewOrderEvent:
+    def __init__(self, order: Order):
+        self.order = order
+
+
+class OrderStatusChangedEvent:
+    def __init__(self, order: Order, old_status: str = "", new_status: str = ""):
+        self.order = order
+        self.old_status = old_status
+        self.new_status = new_status or getattr(order, "status", "")
+
+
+class NewMessageEvent:
+    def __init__(self, message: Message):
+        self.message = message
+
+
+# --------------------------------------------------------------- трансляция
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def offer_title(details: Any) -> str:
+    """Название лота из снимка offerDetails (структура не документирована)."""
+    if not isinstance(details, dict):
+        return ""
+    for key in ("title", "nameRu", "name", "briefDescription", "description"):
+        value = details.get(key)
+        if isinstance(value, dict):
+            value = value.get("ru") or value.get("en") or ""
+        text = _text(value)
+        if text:
+            return text
+    for key in ("subCategory", "category", "game"):
+        text = _text(details.get(key))
+        if text:
+            return text
+    return ""
+
+
+def order_from_api(item: dict, full: dict | None = None) -> Order:
+    data = dict(item or {})
+    if full:
+        data.update(full)
+    buyer = data.get("buyer") or {}
+    quantity = int(data.get("quantity") or 1)
+    title = offer_title(data.get("offerDetails"))
+    offer_id = _text(data.get("offerPublicId"))
+    args = data.get("orderArgs") or []
+    short_id = _text(data.get("shortId"))
+    description = title
+    if quantity > 1:
+        description = f"{description}, {quantity} шт." if description else f"{quantity} шт."
+    html = f'<a href="https://starvell.com/offers/{offer_id}">лот</a>' if offer_id else ""
+    return Order(
+        id=_text(data.get("id")),
+        description=description,
+        title=title,
+        buyer_username=_text(buyer.get("username")),
+        buyer_id=_text(buyer.get("publicId")),
+        chat_id=None,
+        price=round(int(data.get("basePrice") or 0) / 100.0, 2),
+        amount=quantity,
+        lot_id=offer_id,
+        currency="RUB",
+        html=html,
+        status=_text(data.get("status")),
+        short_id=short_id,
+        args=args,
+    )
+
+
+def message_from_api(raw: dict, chat: dict, peer: dict | None, my_public_id: str) -> Message:
+    author_id = _text(raw.get("authorPublicId"))
+    is_system = raw.get("type") == "NOTIFICATION" or not author_id
+    text = _text(raw.get("content"))
+    images = [img.get("url") for img in (raw.get("images") or []) if img.get("url")]
+    username = ""
+    if peer and peer.get("publicId") == author_id:
+        username = _text(peer.get("username"))
+    return Message(
+        id=_text(raw.get("id")),
+        chat_id=_text(chat.get("id")),
+        author=username,
+        author_id=author_id,
+        text=text,
+        type=MessageTypes.SYSTEM if is_system else MessageTypes.NON_SYSTEM,
+        images=images,
+    )
+
+
+def chat_peer(chat: dict, my_public_id: str) -> dict | None:
+    for participant in chat.get("participants") or []:
+        if participant.get("publicId") != my_public_id:
+            return participant
+    return None
+
+
+# ----------------------------------------------------------------- заглушки
+class _Dummy:
+    """Универсальная заглушка для неиспользуемых частей telebot."""
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+    def __call__(self, *args, **kwargs):
+        return _Dummy(*args, **kwargs)
+
+    def add(self, *args, **kwargs):
+        return None
+
+    def row(self, *args, **kwargs):
+        return self
+
+    def __getattr__(self, name):
+        return _Dummy()
+
+
+class _FunPayAPIError(Exception):
+    pass
+
+
+class _RequestFailedError(_FunPayAPIError):
+    pass
+
+
+class _UnauthorizedError(_FunPayAPIError):
+    pass
+
+
+class _WithdrawError(_FunPayAPIError):
+    pass
+
+
+class _RaiseError(_FunPayAPIError):
+    pass
+
+
+class _LotParsingError(_FunPayAPIError):
+    pass
+
+
+class _LotSavingError(_FunPayAPIError):
+    pass
+
+
+class _RefundError(_FunPayAPIError):
+    pass
+
+
+def install_stubs() -> None:
+    """Регистрирует FunPayAPI.*, cardinal, tg_bot.CBT и telebot, если их нет в окружении."""
+    if "FunPayAPI" not in sys.modules:
+        pkg = types.ModuleType("FunPayAPI")
+        pkg.__path__ = []
+
+        types_mod = types.ModuleType("FunPayAPI.types")
+        types_mod.LotFields = LotFields
+        types_mod.Lot = Lot
+        types_mod.Category = Category
+        types_mod.SubCategory = SubCategory
+        types_mod.Order = Order
+        types_mod.OrderShortcut = OrderShortcut
+        types_mod.Message = Message
+        types_mod.ChatShortcut = ChatShortcut
+        types_mod.OrderStatuses = OrderStatuses
+
+        common = types.ModuleType("FunPayAPI.common")
+        common.__path__ = []
+        enums = types.ModuleType("FunPayAPI.common.enums")
+        enums.MessageTypes = MessageTypes
+        enums.SubCategoryTypes = SubCategoryTypes
+        enums.Currency = Currency
+        enums.OrderStatuses = OrderStatuses
+
+        exc_mod = types.ModuleType("FunPayAPI.common.exceptions")
+        exc_mod.FunPayAPIError = _FunPayAPIError
+        exc_mod.RequestFailedError = _RequestFailedError
+        exc_mod.UnauthorizedError = _UnauthorizedError
+        exc_mod.WithdrawError = _WithdrawError
+        exc_mod.RaiseError = _RaiseError
+        exc_mod.LotParsingError = _LotParsingError
+        exc_mod.LotSavingError = _LotSavingError
+        exc_mod.RefundError = _RefundError
+        common.enums = enums
+        common.exceptions = exc_mod
+
+        updater = types.ModuleType("FunPayAPI.updater")
+        updater.__path__ = []
+        events = types.ModuleType("FunPayAPI.updater.events")
+        events.NewOrderEvent = NewOrderEvent
+        events.OrderStatusChangedEvent = OrderStatusChangedEvent
+        events.NewMessageEvent = NewMessageEvent
+        updater.events = events
+
+        pkg.types = types_mod
+        pkg.common = common
+        pkg.updater = updater
+        sys.modules.update({
+            "FunPayAPI": pkg,
+            "FunPayAPI.types": types_mod,
+            "FunPayAPI.common": common,
+            "FunPayAPI.common.enums": enums,
+            "FunPayAPI.common.exceptions": exc_mod,
+            "FunPayAPI.updater": updater,
+            "FunPayAPI.updater.events": events,
+        })
+
+    if "cardinal" not in sys.modules:
+        mod = types.ModuleType("cardinal")
+
+        class Cardinal:  # только для TYPE_CHECKING-импортов в плагинах
+            pass
+
+        mod.Cardinal = Cardinal
+        sys.modules["cardinal"] = mod
+
+    if "tg_bot" not in sys.modules:
+        tg_pkg = types.ModuleType("tg_bot")
+        tg_pkg.__path__ = []
+        cbt_mod = types.ModuleType("tg_bot.CBT")
+        cbt_mod.MAIN = "main"
+        cbt_mod.CATEGORY = "cat"
+        cbt_mod.PLUGIN_SETTINGS = "plugin_settings"
+        cbt_mod.EDIT_PLUGIN = "edit_plugin"
+        cbt_mod.EDIT_PLUGIN_SETTINGS = "edit_plugin_settings"
+        cbt_mod.PLUGINS_LIST = "plugins_list"
+        cbt_mod.TOGGLE_PLUGIN = "toggle_plugin"
+        cbt_mod.DELETE_PLUGIN = "delete_plugin"
+        cbt_mod.CLEAR_STATE = "clear_state"
+        cbt_mod.EMPTY = "empty"
+        tg_pkg.CBT = cbt_mod
+        sys.modules["tg_bot"] = tg_pkg
+        sys.modules["tg_bot.CBT"] = cbt_mod
+
+    try:
+        import telebot  # noqa: F401
+    except Exception:
+        tb = types.ModuleType("telebot")
+        tb.__path__ = []
+        tb._IS_STARVELL_STUB = True
+        tb_types = types.ModuleType("telebot.types")
+
+        for name in ("InlineKeyboardMarkup", "InlineKeyboardButton", "ReplyKeyboardMarkup",
+                     "KeyboardButton", "Message", "CallbackQuery", "User", "Chat", "BotCommand"):
+            setattr(tb_types, name, type(name, (_Dummy,), {}))
+
+        class TeleBot:  # минимальный интерфейс на случай, если плагин его создаёт
+            _IS_STARVELL_STUB = True
+
+            def __init__(self, token=None, *args, **kwargs):
+                self.token = token
+                self.message_handlers: list[Any] = []
+                self.callback_query_handlers: list[Any] = []
+
+            def __getattr__(self, name):
+                return lambda *a, **k: None
+
+        tb.TeleBot = TeleBot
+        tb.types = tb_types
+        sys.modules["telebot"] = tb
+        sys.modules["telebot.types"] = tb_types
+
+
+@dataclass
+class SubCategory:
+    id: int
+    name: str
+    type: Any = SubCategoryTypes.COMMON
+    category: Any = None
+    fullname: str = ""
+
+    def __post_init__(self):
+        if not self.fullname:
+            cat_name = getattr(self.category, "name", "") if self.category else ""
+            self.fullname = f"{cat_name}, {self.name}" if cat_name else self.name
+
+
+@dataclass
+class Category:
+    id: int
+    name: str
+    slug: str = ""
+    subcategories: list[SubCategory] = field(default_factory=list)
+
+    def get_subcategories(self) -> list[SubCategory]:
+        return list(self.subcategories)
+
+
+class DummyBot:
+    def __init__(self):
+        self.message_handlers: list[Any] = []
+        self.callback_query_handlers: list[Any] = []
+
+    def __getattr__(self, name):
+        def _noop(*args, **kwargs):
+            return None
+        return _noop
+
+
+def _chunk_text(text: str, limit: int = 4000) -> list[str]:
+    s = str(text or "")
+    if len(s) <= limit:
+        return [s]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in s.splitlines(keepends=True):
+        if len(line) > limit:
+            if cur:
+                chunks.append("".join(cur))
+                cur = []
+                cur_len = 0
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+            continue
+        if cur_len + len(line) > limit and cur:
+            chunks.append("".join(cur))
+            cur = [line]
+            cur_len = len(line)
+        else:
+            cur.append(line)
+            cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks or [s[:limit]]
+
+
+class StarvellTelegram:
+    """Совместимый слой cardinal.telegram (реальный telebot при наличии TG_BOT_TOKEN или безопасная заглушка)."""
+
+    def __init__(self, token: str | None = None, admin_id: int | None = None):
+        self.token = (token or "").strip()
+        self.authorized_users: dict[int, dict[str, Any]] = {}
+        if admin_id:
+            self.authorized_users[int(admin_id)] = {"username": "admin"}
+        self.commands: dict[str, str] = {}
+        self._state_lock = threading.Lock()
+        self.user_states: dict[int, dict[int, dict[str, Any]]] = {}
+        self._polling_stop = threading.Event()
+        self._polling_thread: threading.Thread | None = None
+        self.enabled = False
+        if self.token:
+            try:
+                import telebot
+                if (
+                    getattr(telebot, "_IS_STARVELL_STUB", False) is True
+                    and getattr(getattr(telebot, "TeleBot", None), "_IS_STARVELL_STUB", False) is True
+                ):
+                    log.error(
+                        "pyTelegramBotAPI не установлен (pip install pyTelegramBotAPI); "
+                        "Telegram-управление отключено."
+                    )
+                    self.bot = DummyBot()
+                else:
+                    self.bot = telebot.TeleBot(self.token, parse_mode="HTML", num_threads=6)
+                    self.enabled = True
+            except Exception as exc:
+                log.error("не удалось инициализировать Telegram-бота: %s", exc)
+                self.bot = DummyBot()
+        else:
+            self.bot = DummyBot()
+
+    # ------------------------------------------------- FunPay-совместимые FSM
+    def set_state(self, chat_id: int, message_id: int | None, user_id: int, state: Any, data: dict | None = None) -> None:
+        with self._state_lock:
+            chat_states = self.user_states.setdefault(int(chat_id), {})
+            chat_states[int(user_id)] = {
+                "state": state,
+                "id": message_id,
+                "data": dict(data) if data is not None else {},
+            }
+
+    def get_state(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        with self._state_lock:
+            st = self.user_states.get(int(chat_id), {}).get(int(user_id))
+            return dict(st) if st is not None else None
+
+    def clear_state(self, chat_id: int, user_id: int, del_msg: bool = False) -> int | None:
+        msg_id: int | None = None
+        with self._state_lock:
+            chat_states = self.user_states.get(int(chat_id))
+            if chat_states and int(user_id) in chat_states:
+                st = chat_states.pop(int(user_id), None)
+                if st:
+                    msg_id = st.get("id")
+                if not chat_states:
+                    self.user_states.pop(int(chat_id), None)
+        if del_msg and msg_id is not None and self.enabled:
+            try:
+                self.bot.delete_message(int(chat_id), msg_id)
+            except Exception:
+                pass
+        return msg_id
+
+    def check_state(self, chat_id: int, user_id: int, state: Any) -> bool:
+        st = self.get_state(chat_id, user_id)
+        return st is not None and st.get("state") == state
+
+    # ------------------------------------------------------------ обработчики
+    def _is_authorized(self, obj: Any) -> bool:
+        user = getattr(obj, "from_user", None)
+        return bool(self.authorized_users) and user is not None and user.id in self.authorized_users
+
+    def msg_handler(self, handler, **kwargs):
+        if not self.enabled:
+            return
+
+        @functools.wraps(handler)
+        def _guarded_msg(msg, *args, **kw):
+            if not self._is_authorized(msg):
+                return None
+            return handler(msg, *args, **kw)
+
+        self.bot.register_message_handler(_guarded_msg, **kwargs)
+
+    def cbq_handler(self, handler, func=None, **kwargs):
+        if not self.enabled:
+            return
+
+        @functools.wraps(handler)
+        def _guarded_cbq(call, *args, **kw):
+            if not self._is_authorized(call):
+                try:
+                    self.bot.answer_callback_query(call.id, "⛔ Доступ запрещён", show_alert=True)
+                except Exception:
+                    pass
+                return None
+            return handler(call, *args, **kw)
+
+        self.bot.register_callback_query_handler(_guarded_cbq, func=func, **kwargs)
+
+    def send_notification(self, text: str, keyboard=None, **kwargs):
+        if not self.enabled:
+            return
+        chunks = _chunk_text(text, limit=4000)
+        safe_kw = {k: v for k, v in kwargs.items() if k in _SAFE_TG_SEND_KWARGS}
+        for uid in list(self.authorized_users):
+            for idx, chunk in enumerate(chunks):
+                markup = keyboard if idx == len(chunks) - 1 else None
+                try:
+                    self.bot.send_message(uid, chunk, reply_markup=markup, **safe_kw)
+                except Exception as exc:
+                    log.warning("Telegram send_notification(%s) error: %s", uid, exc)
+
+    def start_polling_background(self):
+        if not self.enabled:
+            return
+        self._polling_stop.clear()
+
+        def _supervised_poll() -> None:
+            backoff = 2.0
+            while not self._polling_stop.is_set():
+                try:
+                    self.bot.infinity_polling(skip_pending=True)
+                    if self._polling_stop.is_set():
+                        break
+                    backoff = 2.0
+                except Exception as exc:
+                    if self._polling_stop.is_set():
+                        break
+                    log.error("Telegram polling error (retry in %.0fs): %s", backoff, exc)
+                    self._polling_stop.wait(backoff)
+                    backoff = min(30.0, backoff * 2.0)
+
+        t = threading.Thread(target=_supervised_poll, name="sv-tg-polling", daemon=True)
+        self._polling_thread = t
+        t.start()
+
+    def stop_polling(self) -> None:
+        self._polling_stop.set()
+        if self.enabled and hasattr(self.bot, "stop_polling"):
+            try:
+                self.bot.stop_polling()
+            except Exception as exc:
+                log.debug("stop_polling error: %s", exc)
