@@ -132,6 +132,8 @@ class StarvellTGControl(
         self._bg_started = False
         self._update_lock = threading.Lock()
         self._update_inflight = False
+        self._restart_lock = threading.Lock()
+        self._restart_inflight = False
         self._next_bump_attempt_ts: float = 0.0
         self._bump_fail_count: int = 0
         self._registered_bot_id: int | None = None
@@ -786,8 +788,9 @@ class StarvellTGControl(
                 BotCommand("menu", "Панель управления Starvell Cardinal"),
                 BotCommand("help", "Справка по разделам и плагинам"),
                 BotCommand("cancel", "Отменить текущий ввод"),
+                BotCommand("restart", "Перезапустить бота"),
             ]
-            seen = {"menu", "help", "cancel"}
+            seen = {"menu", "help", "cancel", "restart"}
             hidden = {
                 str(h or "").lstrip("/").strip().lower()
                 for h in (getattr(self.tg, "hidden_commands", None) or ())

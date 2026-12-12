@@ -61,8 +61,8 @@ class AutoScreensMixin:
 
         if chunk:
             rows = [
-                f"#{r.get('id')} <code>{_esc(r.get('trigger'))}</code> → {_esc(_trim_text(r.get('response') or '', 80))}"
-                for r in chunk
+                f"{start + i + 1}. <code>{_esc(r.get('trigger'))}</code> → {_esc(_trim_text(r.get('response') or '', 80))}"
+                for i, r in enumerate(chunk)
             ]
             body = "\n".join(rows)
         else:
@@ -78,8 +78,8 @@ class AutoScreensMixin:
         kb.row(_btn(f"{'🟢' if aresp else '🔴'} Автоответчик", "sc:tg:aresp"))
         kb.row(_btn("➕ Добавить", "sc:rule:add", style="primary"))
         del_btns = [
-            _btn(f"🗑 #{r.get('id')}", f"sc:rule:d:{r.get('id')}", style="danger")
-            for r in chunk
+            _btn(f"🗑 {start + i + 1}", f"sc:rule:d:{r.get('id')}", style="danger")
+            for i, r in enumerate(chunk)
             if r.get("id") is not None
         ]
         for i in range(0, len(del_btns), 3):
@@ -149,7 +149,8 @@ class AutoScreensMixin:
                 uname = str(e.get("username") or "")
                 bid = str(e.get("buyer_id") or "")
                 label = uname or bid or f"#{start + local_i + 1}"
-                reason = str(e.get("reason") or "").strip()
+                raw_reason = str(e.get("reason") or "").strip()
+                reason = {"tg_chat": "Из чата", "tg_order": "Из заказа"}.get(raw_reason, raw_reason)
                 r_part = f" — {_esc(_trim_text(reason, 44))}" if reason else ""
                 rows.append(f"• <code>{_esc(label)}</code>{r_part}")
             body = "\n".join(rows)
@@ -294,7 +295,7 @@ class AutoScreensMixin:
         if data == "sc:bl:add":
             self._set_state(cid, "bl_add", uid)
             self._safe_edit(
-                "🚫 Отправьте ник или ID покупателя (можно с причиной через пробел):",
+                "🚫 Отправьте ник покупателя (можно указать причину через пробел):",
                 cid,
                 mid,
                 reply_markup=self._cancel_kb("bl"),
@@ -348,7 +349,7 @@ class AutoScreensMixin:
                 self.store.blacklist_remove(ident)
                 self._safe_answer(call.id, "✅ Убран из ЧС")
             else:
-                self.store.blacklist_add(ident, username=uname, reason="tg_chat")
+                self.store.blacklist_add(ident, username=uname, reason="Из чата")
                 self._safe_answer(call.id, "🚫 Добавлен в ЧС")
             orig_text = str(getattr(call.message, "text", "") or getattr(call.message, "caption", "") or "")
             if "Новое сообщение" not in orig_text:
@@ -376,7 +377,7 @@ class AutoScreensMixin:
                 self.store.blacklist_remove(ident)
                 self._safe_answer(call.id, "✅ Убран из ЧС")
             else:
-                self.store.blacklist_add(ident, username=uname, reason="tg_order")
+                self.store.blacklist_add(ident, username=uname, reason="Из заказа")
                 self._safe_answer(call.id, "🚫 Добавлен в ЧС")
             text, kb = self._order_alert_text_and_kb(osid, meta)
             self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)

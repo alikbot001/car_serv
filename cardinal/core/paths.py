@@ -17,7 +17,7 @@ BACKUPS_DIR: Path = PROJECT_ROOT / "backups"
 VERSION_FILE: Path = PROJECT_ROOT / "version.json"
 MAIN_ENTRY: Path = PROJECT_ROOT / "main.py"
 
-DEFAULT_VERSION: str = "3.1.0"
+DEFAULT_VERSION: str = "3.3.0"
 DEFAULT_BUILD: int = 2026121202
 
 

@@ -82,7 +82,7 @@ class LotsScreensMixin:
 
         header = f"📦 <b>Лоты Starvell ({total})</b> · стр. {page + 1}/{pages}"
         if not item_lines:
-            body = "Лотов не найдено. Проверьте подключение аккаунта в Настройки → Тех. раздел."
+            body = "Лотов не найдено. Проверьте подключение аккаунта в разделе «Настройки»."
         elif len(item_lines) > 6:
             body = "<blockquote expandable>" + "\n".join(item_lines) + "</blockquote>"
         else:
@@ -171,7 +171,7 @@ class LotsScreensMixin:
                     bumped_games.append(gid)
                 except Exception as exc:
                     log.warning("bump game %s err: %s", gid, exc)
-                    errors.append(f"игра {gid}: {format_user_error(exc)}")
+                    errors.append(f"часть лотов не поднята: {format_user_error(exc)}")
 
             if bumped_games:
                 self.store.set("last_bump_ts", str(int(time.time())))

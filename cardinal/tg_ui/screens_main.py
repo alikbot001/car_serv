@@ -172,7 +172,7 @@ class MainScreensMixin:
         if has_api and has_web:
             badge_text, badge_color = "В СЕТИ", "#22C55E"
         elif has_api:
-            badge_text, badge_color = "ТОЛЬКО API", "#F59E0B"
+            badge_text, badge_color = "БАЗОВЫЙ РЕЖИМ", "#F59E0B"
         else:
             badge_text, badge_color = "НЕ В СЕТИ", "#EF4444"
 
@@ -294,6 +294,7 @@ class MainScreensMixin:
         msg: Any = None,
         msg_id: int | None = None,
         call_id: str | None = None,
+        overflow_mode: str = "truncate",
     ) -> None:
         if self._is_headless():
             return
@@ -333,6 +334,7 @@ class MainScreensMixin:
             msg_id=msg_id,
             call_id=call_id,
             fallback_html=_truncate_html(text, 4096),
+            overflow_mode=overflow_mode,
         )
 
     def sys_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
@@ -388,14 +390,14 @@ class MainScreensMixin:
             "• <b>📦 Лоты</b> — просмотр ваших объявлений на Starvell, быстрое включение/отключение и поднятие в поиске.",
             "• <b>🛒 Заказы и 💬 Чаты</b> — статистика продаж, переписка с покупателями, подтверждение выдачи, возвраты и ответы прямо на уведомления.",
             "• <b>🤖 Автоматизация</b> — постоянный онлайн, автоматическое поднятие лотов по расписанию, приветствие, автоответчик по фразам, ответы на отзывы, автовосстановление и автоотключение лотов.",
-            "• <b>🧩 Плагины</b> — загрузка новых <code>.py</code>-плагинов через чат, просмотр описания и команд, включение, отключение и безопасное удаление.",
-            "• <b>⚙️ Настройки</b> — переключение всех модулей, уведомлений, чёрного списка покупателей и технический раздел (ключи доступа, куки сайта, комиссии, диагностика, перезапуск).",
+            "• <b>🧩 Плагины</b> — загрузка новых плагинов через чат, просмотр описания и команд, включение, отключение и безопасное удаление.",
+            "• <b>⚙️ Настройки</b> — переключение всех модулей, уведомлений, чёрного списка покупателей, дополнительные параметры подключения и перезапуск.",
             "",
             "<b>Подключённые плагины:</b>",
         ]
 
         plugin_entries: list[str] = []
-        accounted_cmds: set[str] = {"start", "menu", "help", "cancel", "plugins"}
+        accounted_cmds: set[str] = {"start", "menu", "help", "cancel", "plugins", "restart"}
 
         host = getattr(self.cardinal, "host", None)
         loaded_plugins = list(getattr(host, "plugins", []) or []) if host is not None else []
@@ -435,7 +437,7 @@ class MainScreensMixin:
 
         lines.append("")
         lines.append(
-            "<b>Команды:</b> <code>/menu</code> — меню · <code>/help</code> — справка · <code>/cancel</code> — отменить ввод"
+            "<b>Команды:</b> <code>/menu</code> — меню · <code>/help</code> — справка · <code>/restart</code> — перезапуск · <code>/cancel</code> — отменить ввод"
         )
 
         kb = InlineKeyboardMarkup(row_width=1)
@@ -508,6 +510,27 @@ class MainScreensMixin:
                     self._safe_reply(msg, "Нет активного ввода.")
 
             self._guard_message_handler("cmd_cancel", msg, _run)
+
+        @bot.message_handler(commands=["restart"])
+        def _cmd_restart(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                self._clear_state(msg.chat.id, uid)
+                text, kb = self.restart_confirm_text_and_kb(back_cb="sc:main")
+                self._send_section_card(
+                    msg.chat.id,
+                    text,
+                    kb,
+                    bg_theme="settings",
+                    title="Перезапуск",
+                    badge_text="ПЕРЕЗАПУСК",
+                    overflow_mode="text_fallback",
+                )
+
+            self._guard_message_handler("cmd_restart", msg, _run)
 
     def _handle_main_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
         if data == "sc:main":

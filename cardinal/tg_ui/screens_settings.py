@@ -77,14 +77,13 @@ class SettingsScreensMixin:
 
         res = info if isinstance(info, dict) else _updater.check_for_updates(self.root)
         local_ver = str(res.get("local_version") or STARVELL_VERSION)
-        local_build = res.get("local_build", 0)
         kb = InlineKeyboardMarkup(row_width=1)
 
         if not res.get("ok"):
             err = _esc(res.get("error") or "Не удалось проверить обновления.")
             text = (
                 "⬆️ <b>Обновления Starvell Cardinal</b>\n\n"
-                f"Текущая версия: <b>v{_esc(local_ver)}</b> (build {local_build})\n"
+                f"Текущая версия: <b>v{_esc(local_ver)}</b>\n"
                 f"❌ {err}"
             )
             kb.add(_btn("🔄 Проверить снова", "sc:upd"))
@@ -92,19 +91,18 @@ class SettingsScreensMixin:
             return text, kb
 
         remote_ver = str(res.get("remote_version") or local_ver)
-        remote_build = res.get("remote_build", 0)
         changelog = str(res.get("changelog") or "").strip()
         lines = [
             "⬆️ <b>Обновления Starvell Cardinal</b>",
             "",
-            f"Текущая версия: <b>v{_esc(local_ver)}</b> (build {local_build})",
-            f"Последняя версия: <b>v{_esc(remote_ver)}</b> (build {remote_build})",
+            f"Текущая версия: <b>v{_esc(local_ver)}</b>",
+            f"Последняя версия: <b>v{_esc(remote_ver)}</b>",
         ]
         if changelog:
             lines.append(f"\n📝 <b>Что нового:</b>\n{_esc(_trim_text(changelog, 500, single_line=False))}")
 
         if res.get("update_available"):
-            lines.append("\nДоступна новая версия. Настройки (.env), база и плагины сохранятся.")
+            lines.append("\nДоступна новая версия. Настройки, история и плагины сохранятся.")
             kb.add(_btn("⬆️ Установить обновление", "sc:upd:go", style="success"))
         else:
             lines.append("\n✅ У вас уже установлена последняя версия.")
@@ -202,7 +200,7 @@ class SettingsScreensMixin:
                 kb,
                 bg_theme="settings",
                 title="Обновления",
-                badge_text="UPDATE",
+                badge_text="ОБНОВЛЕНИЕ",
                 msg=call.message,
                 msg_id=mid,
                 call_id=call.id,

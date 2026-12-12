@@ -253,14 +253,14 @@ class PluginsScreensMixin:
             icon = "🟢" if is_act else "🔴"
             meta = self._read_plugin_meta(fname)
             disp_name = _trim_text(meta["name"], 32)
-            item_lines.append(f"{icon} <b>{_esc(disp_name)}</b> (<code>{_esc(fname)}</code>)")
+            item_lines.append(f"{icon} <b>{_esc(disp_name)}</b>")
             pkey = _short_cb_key(fname)
             kb.add(_btn(f"{icon} {_trim_text(meta['name'], 28)}", f"sc:pv:{pkey}"))
 
         body = (
             "\n".join(item_lines)
             if item_lines
-            else "Плагины не установлены. Загрузите <code>.py</code>-файл кнопкой ниже."
+            else "Плагины не установлены. Нажмите «➕ Загрузить плагин» ниже."
         )
 
         if pages > 1:
@@ -298,7 +298,6 @@ class PluginsScreensMixin:
             f"Статус: <b>{status_str}</b>",
             f"Версия: <code>{_esc(_trim_text(meta['version'], 40))}</code>",
             f"Автор: {_esc(_trim_text(meta['author'], 80))}",
-            f"Файл: <code>{_esc(fname)}</code>",
             f"Описание: {_esc(_trim_text(meta['description'], 400, single_line=False))}",
         ]
         if cmd_lines:
@@ -336,9 +335,8 @@ class PluginsScreensMixin:
 
         text = (
             "🗑 <b>Удаление плагина</b>\n\n"
-            f"Вы точно хотите удалить плагин «<b>{_esc(_trim_text(meta['name'], 100))}</b>» "
-            f"(<code>{_esc(fname)}</code>)?\n"
-            "Файл будет удалён безвозвратно."
+            f"Вы точно хотите удалить плагин «<b>{_esc(_trim_text(meta['name'], 100))}</b>»?\n"
+            "Плагин будет удалён безвозвратно."
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.row(
@@ -352,12 +350,13 @@ class PluginsScreensMixin:
 
         text = (
             "🔄 <b>Перезапуск Starvell Cardinal</b>\n\n"
-            "Применить изменения и перезапустить процесс?"
+            "<blockquote>Вы уверены, что хотите перезапустить бота?\n"
+            "Он вернётся в сеть через несколько секунд.</blockquote>"
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
-            _btn("✅ Подтвердить", "sc:rst:ok", style="danger"),
-            _btn("❌ Отмена", back_cb),
+            _btn("🔄 Перезапустить", "sc:rst:ok", style="danger"),
+            _btn("✖️ Отмена", back_cb),
         )
         return text, kb
 
@@ -476,8 +475,7 @@ class PluginsScreensMixin:
                 kb.add(_btn("🔄 Перезапустить", "sc:rst", style="danger"))
                 kb.add(_btn("⬅️ Назад", "sc:plugins"))
                 msg_text = (
-                    f"✅ Плагин «<b>{_esc(_trim_text(meta['name'], 100))}</b>» "
-                    f"(<code>{_esc(target_name)}</code>) удалён.\n\n"
+                    f"✅ Плагин «<b>{_esc(_trim_text(meta['name'], 100))}</b>» удалён.\n\n"
                     "⚠️ Изменения вступят в силу после перезапуска Starvell Cardinal."
                 )
             else:
@@ -502,7 +500,7 @@ class PluginsScreensMixin:
         if data == "sc:padd":
             self._set_state(cid, "plg_upload", uid)
             self._safe_edit(
-                "📎 Отправьте <code>.py</code> файл плагина в этот чат.",
+                "📎 Отправьте файл плагина в этот чат.",
                 cid,
                 mid,
                 reply_markup=self._cancel_kb("plugins"),
@@ -513,17 +511,54 @@ class PluginsScreensMixin:
 
         if data == "sc:rst":
             text, kb = self.restart_confirm_text_and_kb(back_cb="sc:plugins")
-            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+            self._send_section_card(
+                cid,
+                text,
+                kb,
+                bg_theme="settings",
+                title="Перезапуск",
+                badge_text="ПЕРЕЗАПУСК",
+                msg=call.message,
+                msg_id=mid,
+                call_id=call.id,
+                overflow_mode="text_fallback",
+            )
             return True
 
         if data == "sc:rst:tech":
             text, kb = self.restart_confirm_text_and_kb(back_cb="sc:tech")
-            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+            self._send_section_card(
+                cid,
+                text,
+                kb,
+                bg_theme="settings",
+                title="Перезапуск",
+                badge_text="ПЕРЕЗАПУСК",
+                msg=call.message,
+                msg_id=mid,
+                call_id=call.id,
+                overflow_mode="text_fallback",
+            )
             return True
 
         if data == "sc:rst:ok":
+            lock = getattr(self, "_restart_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._restart_lock = lock
+            with lock:
+                if getattr(self, "_restart_inflight", False):
+                    self._safe_answer(call.id, "⏳ Перезапуск уже выполняется...")
+                    return True
+                self._restart_inflight = True
             self._safe_answer(call.id, "🔄 Перезапускаю...")
-            self._safe_edit("🔄 Перезапускаю <b>Starvell Cardinal</b>...", cid, mid, msg=call.message)
+            self._safe_edit(
+                "🔄 <b>Перезапускаю бота...</b>\n\n"
+                "<blockquote>Через 5–10 секунд он снова выйдет на связь.</blockquote>",
+                cid,
+                mid,
+                msg=call.message,
+            )
             threading.Timer(1.0, self._perform_restart).start()
             return True
 
@@ -551,7 +586,7 @@ class PluginsScreensMixin:
                 ):
                     self._safe_reply(
                         msg,
-                        "❌ Недопустимое имя файла. Используйте латиницу/цифры и расширение <code>.py</code>.",
+                        "❌ Недопустимое имя файла плагина. Используйте латинские буквы и цифры.",
                         reply_markup=self._cancel_kb("plugins"),
                     )
                     return
@@ -596,18 +631,20 @@ class PluginsScreensMixin:
 
                     rst_kb = InlineKeyboardMarkup(row_width=1)
                     rst_kb.add(_btn("🔄 Перезапустить", "sc:rst", style="danger"))
+                    saved_meta = self._read_plugin_meta(fname)
                     self._safe_reply(
                         msg,
-                        f"✅ Плагин <code>{_esc(fname)}</code> сохранён и проверен.\n"
+                        f"✅ Плагин «<b>{_esc(_trim_text(saved_meta['name'], 100))}</b>» сохранён и проверен.\n"
                         "Изменения вступят в силу после перезапуска Starvell Cardinal.",
                         reply_markup=rst_kb,
                     )
                     self._safe_send(msg.chat.id, text, reply_markup=kb)
                 except py_compile.PyCompileError as exc:
                     safe_err = _sanitize_pycompile_error(exc, fname)
+                    log.warning("plugin syntax error (%s): %s", fname, safe_err)
                     self._safe_reply(
                         msg,
-                        f"❌ Ошибка синтаксиса плагина: <code>{_esc(safe_err)}</code>",
+                        "❌ Файл плагина повреждён или содержит ошибку. Проверьте файл и попробуйте снова.",
                         reply_markup=self._cancel_kb("plugins"),
                     )
                 except PermissionError:

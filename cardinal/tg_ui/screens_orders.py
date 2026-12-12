@@ -135,7 +135,7 @@ class OrdersScreensMixin:
             elif my_id and author_id == my_id:
                 who = "Вы"
             else:
-                who = peer_name or author_id[:8]
+                who = peer_name or "Покупатель"
             content = str(m.get("content") or "").strip()
             imgs = m.get("images") or []
             if not content and imgs:
