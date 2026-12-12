@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from typing import Any
 
-from starvell_api import rub_str
+from cardinal.api.seller_api import rub_str
 
 log = logging.getLogger("starvell.commission")
 

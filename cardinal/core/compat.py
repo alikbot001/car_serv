@@ -360,6 +360,11 @@ def install_stubs() -> None:
 
         mod.Cardinal = Cardinal
         sys.modules["cardinal"] = mod
+    elif not hasattr(sys.modules["cardinal"], "Cardinal"):
+        class Cardinal:  # только для TYPE_CHECKING-импортов в плагинах
+            pass
+
+        setattr(sys.modules["cardinal"], "Cardinal", Cardinal)
 
     if "tg_bot" not in sys.modules:
         tg_pkg = types.ModuleType("tg_bot")

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 echo "============================================================"
-echo "  Starvell Cardinal v3.0.0 — Установка окружения (Linux)"
+echo "  Starvell Cardinal v3.1.0 — Установка окружения (Linux)"
 echo "============================================================"
 echo
 
@@ -31,7 +31,7 @@ echo "Устанавливаю зависимости из requirements.txt..."
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -r requirements.txt
 
-chmod +x start.sh
+chmod +x start.sh update.sh
 
 echo
 echo "============================================================"

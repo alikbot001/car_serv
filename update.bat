@@ -8,7 +8,7 @@ cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" goto :no_venv
 
-".venv\Scripts\python.exe" starvell_updater.py --apply
+".venv\Scripts\python.exe" -m cardinal.core.updater --apply
 set "EXIT_CODE=%errorlevel%"
 echo.
 if "%EXIT_CODE%"=="0" goto :ok

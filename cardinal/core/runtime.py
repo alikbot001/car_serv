@@ -17,10 +17,11 @@ from typing import Any
 
 import requests
 
-from starvell_api import SellerAPI, SellerApiError, kopeks_to_rub, rub_str, rub_to_kopeks
-from starvell_bindings import Store
-from starvell_commission import CommissionManager
-from starvell_compat import (
+from cardinal.api.bindings import Store
+from cardinal.api.commission import CommissionManager
+from cardinal.api.seller_api import SellerAPI, SellerApiError, kopeks_to_rub, rub_str, rub_to_kopeks
+from cardinal.api.web_client import StarvellWeb, StarvellWebError
+from cardinal.core.compat import (
     Category,
     ChatShortcut,
     Lot,
@@ -37,9 +38,9 @@ from starvell_compat import (
     message_from_api,
     order_from_api,
 )
-from starvell_features import FeatureEngine
-from starvell_tg_ui import StarvellTGControl
-from starvell_web import StarvellWeb, StarvellWebError
+from cardinal.core.features import FeatureEngine
+from cardinal.core.paths import APP_VERSION, PLUGINS_DIR, RUNTIME_DB_PATH
+from cardinal.tg_ui.controller import StarvellTGControl
 
 log = logging.getLogger("starvell.runtime")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -634,10 +635,10 @@ class PluginHost:
 class StarvellCardinal:
     """Аналог Cardinal для Starvell: .api, .web, .commissions, .account, .features, .telegram, .send_message, .store."""
 
-    VERSION = "3.0.0"
+    VERSION = APP_VERSION
 
-    def __init__(self, api_key: str | None = None, db_path: str | Path = "storage/runtime.db",
-                 plugins_dir: str | Path = "plugins", telegram: Any = None):
+    def __init__(self, api_key: str | None = None, db_path: str | Path = RUNTIME_DB_PATH,
+                 plugins_dir: str | Path = PLUGINS_DIR, telegram: Any = None):
         install_stubs()
         self._start_monotonic = time.monotonic()
         self._cache_lock = threading.Lock()
@@ -749,7 +750,7 @@ class StarvellCardinal:
         self.order_status_changed_handlers: list[Any] = []
         self.post_start_handlers: list[Any] = []
         self.stop_handlers: list[Any] = []
-        self.VERSION = "3.0.0"
+        self.VERSION = self.VERSION
         self.plugin_commands: dict[str, list[tuple[str, str]]] = {}
         self.host = PluginHost(self, plugins_dir)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Нативный графический лаунчер и диагностический центр Starvell Cardinal v3.0.0.
+"""Нативный графический лаунчер и диагностический центр Starvell Cardinal v3.1.0.
 
 Возможности:
 - Работает на стандартной библиотеке Python (tkinter + ttk), без лишних зависимостей.
@@ -14,431 +14,64 @@ from __future__ import annotations
 
 import argparse
 import atexit
-import datetime
-import json
 import os
-import platform
 import queue
-import re
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
-from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from starvell_env import (  # noqa: E402
+from cardinal.core.env import (
     load_env,
-    mask_secret,
     parse_netscape_cookies,
     update_env_file,
 )
+from cardinal.core.paths import (
+    ENV_PATH,
+    MAIN_ENTRY,
+    PROJECT_ROOT as ROOT,
+    STORAGE_DIR,
+)
+from cardinal.launcher.diagnostics import (
+    APP_TITLE,
+    APP_VERSION,
+    MAX_LOG_LINES,
+    RESTART_EXIT_CODE,
+    _CTRL_MULTILINE_RE,
+    _CTRL_SINGLE_LINE_RE,
+    _INVISIBLE_CHARS_RE,
+    build_diagnostic_report,
+    classify_log_line,
+    looks_like_cookie_bundle,
+    redact_secrets,
+    run_connection_checks,
+    sanitize_all_fields,
+    sanitize_field_value,
+)
+
 try:
-    import starvell_updater  # noqa: E402
+    from cardinal.core import updater as starvell_updater
 except Exception:
     starvell_updater = None  # type: ignore[assignment]
 
-APP_VERSION = "3.0.0"
-APP_TITLE = f"Starvell Cardinal v{APP_VERSION}"
-RESTART_EXIT_CODE = 42
-MAX_LOG_LINES = 5000
+__all__ = [
+    "APP_TITLE",
+    "APP_VERSION",
+    "MAX_LOG_LINES",
+    "RESTART_EXIT_CODE",
+    "ROOT",
+    "StarvellLauncherApp",
+    "build_diagnostic_report",
+    "classify_log_line",
+    "looks_like_cookie_bundle",
+    "main",
+    "redact_secrets",
+    "run_connection_checks",
+    "sanitize_all_fields",
+    "sanitize_field_value",
+]
 
-# Невидимые и управляющие символы, которые часто попадают при копировании из браузера/TG
-_INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u200e\u200f\u2060\u00ad]")
-_CTRL_SINGLE_LINE_RE = re.compile(r"[\x00-\x1f\x7f]")
-_CTRL_MULTILINE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-# Регулярные выражения для строгого скрытия секретов в диагностических отчётах
-_RE_STV_KEY = re.compile(r"\bstv_[A-Za-z0-9._-]{4,}\b")
-_RE_TG_BOT_URL_TOKEN = re.compile(r"(\bbot)(\d{6,15}:[A-Za-z0-9_-]{20,})")
-_RE_TG_TOKEN = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
-_RE_ENV_SECRET = re.compile(
-    r"(?i)\b(STARVELL_API_KEY|TG_BOT_TOKEN|STARVELL_SESSION|STARVELL_SID)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s;,]+)"
-)
-_RE_COOKIE_SECRET = re.compile(
-    r"(?i)\b(session|sid)\s*=\s*(\"[^\"]*\"|'[^']*'|[^;\s\r\n,'\"\)\]}]+)"
-)
-_RE_AUTH_HEADER = re.compile(r"(?i)((?:Authorization|X-API-Key)\s*:\s*(?:Bearer\s+)?)([^\s\r\n,\"']+)")
-_RE_JSON_SECRET = re.compile(
-    r'(?i)("(?:session|sid|session_cookie|sid_cookie|api_key|apiKey|token|tg_bot_token|starvell_api_key)"\s*:\s*")([^"]+)(")'
-)
-
-_ENV_PREFIX_MAP: dict[str, tuple[str, ...]] = {
-    "STARVELL_API_KEY": ("STARVELL_API_KEY", "API_KEY"),
-    "TG_BOT_TOKEN": ("TG_BOT_TOKEN", "BOT_TOKEN"),
-    "TG_ADMIN_ID": ("TG_ADMIN_ID", "ADMIN_ID", "ID"),
-    "STARVELL_SESSION": ("STARVELL_SESSION", "SESSION"),
-    "STARVELL_SID": ("STARVELL_SID", "SID"),
-    "STARVELL_POLL_INTERVAL": ("STARVELL_POLL_INTERVAL", "POLL_INTERVAL"),
-}
-
-_ERROR_PATTERNS = (
-    "traceback",
-    "exception",
-    " error",
-    "error:",
-    "critical",
-    "ошибка",
-    "[ошибка]",
-    "❌",
-    "errno",
-    "modulenotfounderror",
-    "importerror",
-    "syntaxerror",
-    "valueerror",
-    "runtimeerror",
-    "connectionerror",
-    "timeout",
-    "401 ",
-    "403 ",
-)
-_WARN_PATTERNS = ("warning", "warn:", "⚠️", "предупреждение")
-_SUCCESS_PATTERNS = ("аккаунт:", "запущен", "✅", "готово!", "успешно")
-
-
-def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
-    """Строго вырезает/маскирует все секреты (API-ключи Starvell, TG-токены, куки session/sid)."""
-    if not text:
-        return ""
-    out = str(text)
-
-    # 1. Сначала заменяем известные текущие значения секретов (если длина >= 6)
-    if extra_secrets:
-        unique_secrets = sorted(
-            {s.strip() for s in extra_secrets if isinstance(s, str) and len(s.strip()) >= 6},
-            key=len,
-            reverse=True,
-        )
-        for sec in unique_secrets:
-            if sec in out:
-                out = out.replace(sec, "[REDACTED]")
-
-    # 2. Netscape cookies.txt строки для starvell.com
-    lines = out.splitlines(keepends=True)
-    cleaned_lines: list[str] = []
-    for line in lines:
-        if "\t" in line and "starvell.com" in line.lower():
-            ending = ""
-            body = line
-            if body.endswith("\r\n"):
-                ending, body = "\r\n", body[:-2]
-            elif body.endswith("\n"):
-                ending, body = "\n", body[:-1]
-            parts = body.split("\t")
-            if len(parts) >= 7 and parts[5].strip().lower() in ("session", "sid") and parts[6].strip():
-                parts[6] = "[REDACTED]"
-                line = "\t".join(parts) + ending
-        cleaned_lines.append(line)
-    out = "".join(cleaned_lines)
-
-    # 3. Регулярные паттерны секретов
-    out = _RE_TG_BOT_URL_TOKEN.sub(r"\1[TG_TOKEN_REDACTED]", out)
-    out = _RE_TG_TOKEN.sub("[TG_TOKEN_REDACTED]", out)
-    out = _RE_STV_KEY.sub("stv_[REDACTED]", out)
-    out = _RE_ENV_SECRET.sub(r"\1=[REDACTED]", out)
-    out = _RE_COOKIE_SECRET.sub(r"\1=[REDACTED]", out)
-    out = _RE_AUTH_HEADER.sub(r"\1[REDACTED]", out)
-    out = _RE_JSON_SECRET.sub(r"\1[REDACTED]\3", out)
-    return out
-
-
-def _strip_wrapping_quotes(val: str) -> str:
-    s = val.strip()
-    pairs = (('"', '"'), ("'", "'"), ("`", "`"), ("«", "»"))
-    changed = True
-    while changed and len(s) >= 2:
-        changed = False
-        for left, right in pairs:
-            if s.startswith(left) and s.endswith(right):
-                s = s[len(left) : -len(right)].strip()
-                changed = True
-                break
-    return s
-
-
-def sanitize_field_value(key: str, raw: str) -> str:
-    """Очищает введённое значение поля от невидимых символов, кавычек и случайных префиксов."""
-    if not raw:
-        return ""
-    s = str(raw).replace("\u00a0", " ")
-    s = _INVISIBLE_CHARS_RE.sub("", s)
-    s = _CTRL_SINGLE_LINE_RE.sub("", s).strip()
-
-    # Убираем случайный префикс export KEY= или KEY=
-    if s.lower().startswith("export "):
-        s = s[7:].strip()
-
-    prefixes = _ENV_PREFIX_MAP.get(key, ())
-    upper_s = s.upper()
-    for pref in prefixes:
-        for sep in ("=", ":"):
-            token = pref + sep
-            if upper_s.startswith(token):
-                s = s[len(token) :].strip()
-                upper_s = s.upper()
-                break
-            # Поддержка "KEY = value"
-            m = re.match(rf"^(?i:{re.escape(pref)})\s*{re.escape(sep)}\s*(.+)$", s)
-            if m:
-                s = m.group(1).strip()
-                upper_s = s.upper()
-                break
-
-    s = _strip_wrapping_quotes(s)
-
-    if key == "TG_ADMIN_ID":
-        compact = re.sub(r"\s+", "", s)
-        if compact.isdigit():
-            s = compact
-    elif key == "STARVELL_POLL_INTERVAL":
-        s = re.sub(r"(?i)\s*(сек\.?|sec\.?|s)$", "", s).strip()
-        s = s.replace(",", ".")
-
-    return s.strip()
-
-
-def looks_like_cookie_bundle(raw: str) -> bool:
-    """Определяет, похоже ли вставленное значение на строку Cookie: / Netscape cookies.txt / пары key=val."""
-    if not raw:
-        return False
-    low = raw.lower()
-    if "\t" in raw and ("starvell.com" in low or "session" in low or "sid" in low):
-        return True
-    if "cookie:" in low:
-        return True
-    if ";" in raw and "=" in raw:
-        return True
-    if re.search(r"\b(?:starvell_)?(?:session|sid)\s*=", raw, re.I):
-        return True
-    return False
-
-
-def sanitize_all_fields(values: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    """Очищает все 6 полей настроек и автоматически разбирает куки, если вставлен Cookie-блок."""
-    notes: list[str] = []
-    out = dict(values)
-
-    # Сначала проверяем, не вставлен ли Cookie-блок / Netscape в STARVELL_SESSION или STARVELL_SID
-    for cookie_field in ("STARVELL_SESSION", "STARVELL_SID"):
-        raw_val = out.get(cookie_field, "")
-        cleaned_multi = _CTRL_MULTILINE_RE.sub("", _INVISIBLE_CHARS_RE.sub("", str(raw_val or "")))
-        if looks_like_cookie_bundle(cleaned_multi):
-            parsed = parse_netscape_cookies(cleaned_multi)
-            if parsed:
-                if parsed.get("session"):
-                    out["STARVELL_SESSION"] = parsed["session"]
-                if parsed.get("sid"):
-                    out["STARVELL_SID"] = parsed["sid"]
-                extracted_names = ", ".join(sorted(parsed.keys()))
-                notes.append(f"Из вставленных кук автоматически извлечены: {extracted_names}")
-
-    for key in (
-        "STARVELL_API_KEY",
-        "TG_BOT_TOKEN",
-        "TG_ADMIN_ID",
-        "STARVELL_SESSION",
-        "STARVELL_SID",
-        "STARVELL_POLL_INTERVAL",
-    ):
-        out[key] = sanitize_field_value(key, out.get(key, ""))
-
-    return out, notes
-
-
-def classify_log_line(line: str) -> str:
-    """Возвращает тег подсветки для строки лога: error | warning | success | meta | normal."""
-    stripped = (line or "").strip()
-    if not stripped:
-        return "normal"
-    if stripped.startswith("[Launcher]"):
-        return "meta"
-    low = stripped.lower()
-    if any(p in low for p in _ERROR_PATTERNS):
-        return "error"
-    if stripped.startswith('File "') and ", line " in stripped:
-        return "error"
-    if any(p in low for p in _WARN_PATTERNS):
-        return "warning"
-    if any(p in low for p in _SUCCESS_PATTERNS):
-        return "success"
-    return "normal"
-
-
-def build_diagnostic_report(
-    log_lines: list[str],
-    env_values: dict[str, str] | None = None,
-    status_text: str = "",
-    last_exit_code: int | None = None,
-    tail_limit: int = 120,
-) -> str:
-    """Формирует готовый к отправке отчёт об ошибках со строгим скрытием всех секретов."""
-    env_map = dict(env_values or {})
-    if not env_map:
-        env_path = ROOT / ".env"
-        if env_path.exists():
-            try:
-                env_map = load_env(env_path, override=False)
-            except Exception:
-                env_map = {}
-
-    extra_secrets = [
-        env_map.get("STARVELL_API_KEY", ""),
-        env_map.get("TG_BOT_TOKEN", ""),
-        env_map.get("STARVELL_SESSION", ""),
-        env_map.get("STARVELL_SID", ""),
-        os.environ.get("STARVELL_API_KEY", ""),
-        os.environ.get("TG_BOT_TOKEN", ""),
-        os.environ.get("STARVELL_SESSION", ""),
-        os.environ.get("STARVELL_SID", ""),
-    ]
-
-    def _key_state(k: str, *, is_secret: bool = True) -> str:
-        val = (env_map.get(k) or os.environ.get(k) or "").strip()
-        if not val:
-            return "не задан"
-        if is_secret:
-            return f"задан ({mask_secret(val)})"
-        return f"задан ({val})"
-
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    py_ver = sys.version.replace("\n", " ")
-
-    header_lines = [
-        f"=== {APP_TITLE} — Отчёт об ошибках ===",
-        f"Время: {now_str}",
-        f"ОС: {platform.platform()} ({platform.machine()})",
-        f"Python: {py_ver}",
-        f"Статус: {status_text or 'неизвестно'}"
-        + (f" (код выхода: {last_exit_code})" if last_exit_code is not None else ""),
-        f".env существует: {'да' if (ROOT / '.env').exists() else 'нет'}",
-        "Ключи (маскированы):",
-        f"  STARVELL_API_KEY: {_key_state('STARVELL_API_KEY', is_secret=True)}",
-        f"  TG_BOT_TOKEN: {_key_state('TG_BOT_TOKEN', is_secret=True)}",
-        f"  TG_ADMIN_ID: {'задан' if (env_map.get('TG_ADMIN_ID') or os.environ.get('TG_ADMIN_ID') or '').strip() else 'не задан'}",
-        f"  STARVELL_SESSION: {_key_state('STARVELL_SESSION', is_secret=True)}",
-        f"  STARVELL_SID: {_key_state('STARVELL_SID', is_secret=True)}",
-        f"  STARVELL_POLL_INTERVAL: {_key_state('STARVELL_POLL_INTERVAL', is_secret=False)}",
-    ]
-
-    error_lines = [ln for ln in log_lines if classify_log_line(ln) == "error"]
-    sections = ["\n".join(header_lines)]
-
-    if error_lines:
-        sections.append(
-            "--- Найденные ошибки (последние 40) ---\n" + "\n".join(error_lines[-40:])
-        )
-    else:
-        sections.append("--- Найденные ошибки ---\n(явных строк ERROR/Traceback не обнаружено)")
-
-    tail = log_lines[-tail_limit:] if log_lines else ["(лог пуст)"]
-    sections.append(f"--- Последние {len(tail)} строк лога ---\n" + "\n".join(tail))
-
-    raw_report = "\n\n".join(sections) + "\n"
-    return redact_secrets(raw_report, extra_secrets=extra_secrets)
-
-
-def run_connection_checks(values: dict[str, str]) -> list[tuple[bool, str]]:
-    """Проверяет Starvell API, веб-куки Starvell и Telegram-бота. Возвращает список (ok, message)."""
-    cleaned, notes = sanitize_all_fields(values)
-    results: list[tuple[bool, str]] = []
-    for note in notes:
-        results.append((True, f"ℹ️ {note}"))
-
-    api_key = cleaned.get("STARVELL_API_KEY", "")
-    tg_token = cleaned.get("TG_BOT_TOKEN", "")
-    tg_admin = cleaned.get("TG_ADMIN_ID", "")
-    sess = cleaned.get("STARVELL_SESSION", "")
-    sid = cleaned.get("STARVELL_SID", "")
-    secrets_list = [api_key, tg_token, sess, sid]
-
-    # 1. Проверка Starvell API Key
-    if not api_key:
-        results.append((False, "❌ Starvell API: не указан STARVELL_API_KEY."))
-    else:
-        try:
-            from starvell_api import SellerAPI
-
-            api = SellerAPI(api_key=api_key, timeout=15.0, max_retries=1)
-            try:
-                me = api.me()
-                uname = me.get("username") or "unknown"
-                pid = me.get("publicId") or "?"
-                results.append((True, f"✅ Starvell API: подключено! Аккаунт {uname} ({pid})."))
-            finally:
-                api.close()
-        except Exception as exc:
-            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}", secrets_list)
-            results.append((False, f"❌ Starvell API: {err_msg}"))
-
-    # 2. Проверка веб-кук Starvell (если заполнены)
-    if sess or sid:
-        if not (sess and sid):
-            results.append(
-                (False, "⚠️ Веб-куки Starvell: нужно указать ОБЕ куки (и session, и sid).")
-            )
-        else:
-            try:
-                from starvell_web import StarvellWeb
-
-                web = StarvellWeb(session_cookie=sess, sid_cookie=sid, timeout=15.0)
-                try:
-                    user = web.me()
-                    uname = user.get("username") or user.get("name") or "OK"
-                    results.append((True, f"✅ Веб-куки Starvell: сессия активна ({uname})."))
-                finally:
-                    web.close()
-            except Exception as exc:
-                err_msg = redact_secrets(f"{type(exc).__name__}: {exc}", secrets_list)
-                results.append((False, f"❌ Веб-куки Starvell: {err_msg}"))
-    else:
-        results.append((True, "ℹ️ Веб-куки Starvell: не указаны (опционально, можно добавить позже)."))
-
-    # 3. Проверка Telegram Bot Token
-    if tg_token:
-        try:
-            url = f"https://api.telegram.org/bot{tg_token}/getMe"
-            data: dict[str, Any] = {}
-            try:
-                import requests
-
-                resp = requests.get(url, timeout=15)
-                data = resp.json()
-            except ImportError:
-                req = urllib.request.Request(url, headers={"User-Agent": "StarvellCardinal/3.0"})
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    data = json.loads(r.read().decode("utf-8", errors="replace"))
-
-            if data.get("ok") and isinstance(data.get("result"), dict):
-                bot_info = data["result"]
-                b_user = bot_info.get("username") or "?"
-                b_name = bot_info.get("first_name") or ""
-                results.append((True, f"✅ Telegram-бот: @{b_user} ({b_name})."))
-            else:
-                desc = redact_secrets(str(data.get("description") or data), secrets_list)
-                results.append((False, f"❌ Telegram-бот: ошибка токена ({desc})."))
-        except Exception as exc:
-            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}", secrets_list)
-            results.append((False, f"❌ Telegram-бот: {err_msg}"))
-
-        if not tg_admin.isdigit() or int(tg_admin) <= 0:
-            results.append((False, "❌ Telegram Admin ID: укажите числовой ID (только цифры, от @userinfobot)."))
-        else:
-            results.append((True, f"✅ Telegram Admin ID: {tg_admin}."))
-    else:
-        results.append((True, "ℹ️ Telegram-бот: не указан (можно добавить позже)."))
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# GUI Application (Tkinter + ttk)
-# ---------------------------------------------------------------------------
 
 def _install_universal_hotkeys(widget: Any, *, readonly: bool = False, on_paste_cb: Any = None) -> None:
     """Привязывает Ctrl+V / Ctrl+C / Ctrl+X / Ctrl+A по аппаратному keycode (Windows RU+EN)
@@ -523,7 +156,6 @@ def _install_universal_hotkeys(widget: Any, *, readonly: bool = False, on_paste_
         return "break"
 
     def _on_ctrl_key(event: Any) -> str | None:
-        # Игнорируем AltGr (Ctrl+Alt) на некоторых клавиатурах
         if (getattr(event, "state", 0) & 0x20000) != 0:
             return None
 
@@ -556,7 +188,6 @@ def _install_universal_hotkeys(widget: Any, *, readonly: bool = False, on_paste_
     widget.bind("<<Cut>>", lambda _e: _do_cut())
 
     if readonly:
-        # Разрешаем навигацию и копирование, но блокируем набор текста
         allowed_nav = {
             "Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next",
             "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
@@ -572,7 +203,6 @@ def _install_universal_hotkeys(widget: Any, *, readonly: bool = False, on_paste_
         widget.bind("<KeyPress>", _block_edit)
         widget.bind("<Button-2>", lambda _e: "break")
 
-    # Сохраняем методы для контекстного меню
     widget._sv_copy = _do_copy
     widget._sv_paste = _do_paste
     widget._sv_cut = _do_cut
@@ -615,7 +245,7 @@ def _attach_context_menu(
 
 
 class StarvellLauncherApp:
-    """Главное окно лаунчера Starvell Cardinal v3.0.0."""
+    """Главное окно лаунчера Starvell Cardinal v3.1.0."""
 
     def __init__(self, initial_tab: str = "auto", autostart: bool = True) -> None:
         import tkinter as tk
@@ -624,14 +254,13 @@ class StarvellLauncherApp:
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
-        self.env_path = ROOT / ".env"
+        self.env_path = ENV_PATH
 
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
         self.root.geometry("780x640")
         self.root.minsize(680, 520)
 
-        # Состояние процесса и логов
         self._proc: subprocess.Popen[str] | None = None
         self._proc_lock = threading.Lock()
         self._stop_requested = False
@@ -647,17 +276,12 @@ class StarvellLauncherApp:
         self._update_running = False
         self._update_available_ver = ""
 
-        # Настройка стилей
         self._configure_styles()
-
-        # Построение интерфейса
         self._build_ui()
 
-        # Загрузка текущих значений .env
         env_data = self._reload_env_into_fields()
         has_api_key = bool((env_data.get("STARVELL_API_KEY") or "").strip())
 
-        # Выбор стартовой вкладки
         if initial_tab == "settings":
             self.notebook.select(self.tab_settings)
         elif initial_tab == "run":
@@ -671,12 +295,9 @@ class StarvellLauncherApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         atexit.register(self._cleanup_process_sync)
 
-        # Запускаем цикл опроса очереди логов
         self.root.after(100, self._poll_queue)
-        # Тихая неблокирующая проверка обновлений через 3 секунды после открытия
         self.root.after(3000, self._start_silent_update_check)
 
-        # Автозапуск бота при старте, если ключ уже настроен и открыта вкладка запуска
         if autostart and has_api_key and initial_tab != "settings":
             self.root.after(250, self.start_bot)
         elif not has_api_key:
@@ -698,7 +319,6 @@ class StarvellLauncherApp:
         style.configure("Hint.TLabel", font=("Segoe UI", 8), foreground="#555555")
 
     def _build_ui(self) -> None:
-        tk = self.tk
         ttk = self.ttk
 
         self.notebook = ttk.Notebook(self.root)
@@ -720,7 +340,6 @@ class StarvellLauncherApp:
         tk = self.tk
         ttk = self.ttk
 
-        # Верхняя строка статуса
         top_bar = tk.Frame(self.tab_run, bg="#f3f4f6", bd=1, relief="solid", padx=12, pady=8)
         top_bar.pack(fill="x", pady=(0, 8))
 
@@ -744,7 +363,6 @@ class StarvellLauncherApp:
         )
         self.counters_label.pack(side="right")
 
-        # Панель кнопок управления
         btn_bar = tk.Frame(self.tab_run)
         btn_bar.pack(fill="x", pady=(0, 6))
 
@@ -838,7 +456,6 @@ class StarvellLauncherApp:
         )
         self.btn_clear_log.pack(side="right", padx=(0, 5))
 
-        # Полоса обратной связи (например, "✅ Отчёт скопирован — можно отправлять в чат!")
         self.feedback_label = tk.Label(
             self.tab_run,
             text="Подсказка: любые ошибки отображаются ниже. Кнопка «📋 Скопировать ошибки» автоматически скрывает ключи и куки.",
@@ -848,7 +465,6 @@ class StarvellLauncherApp:
         )
         self.feedback_label.pack(fill="x", pady=(0, 6))
 
-        # Живое окно лога
         log_frame = ttk.Frame(self.tab_run)
         log_frame.pack(fill="both", expand=True)
 
@@ -871,7 +487,6 @@ class StarvellLauncherApp:
         log_scroll.pack(side="right", fill="y")
         self.log_text.pack(side="left", fill="both", expand=True)
 
-        # Цветовые теги
         self.log_text.tag_configure("error", foreground="#fca5a5", background="#3f1515")
         self.log_text.tag_configure("warning", foreground="#fcd34d")
         self.log_text.tag_configure("success", foreground="#4ade80")
@@ -961,7 +576,6 @@ class StarvellLauncherApp:
             _install_universal_hotkeys(ent, readonly=False, on_paste_cb=on_paste)
             _attach_context_menu(tk, ent, readonly=False)
 
-        # Опция скрытия секретов
         opt_row = ttk.Frame(self.tab_settings)
         opt_row.pack(fill="x", pady=(4, 8))
         self.hide_secrets_var = tk.BooleanVar(value=False)
@@ -972,7 +586,6 @@ class StarvellLauncherApp:
             command=self._toggle_secret_mask,
         ).pack(side="left")
 
-        # Кнопки действий настроек
         act_row = tk.Frame(self.tab_settings)
         act_row.pack(fill="x", pady=(4, 8))
 
@@ -1006,7 +619,6 @@ class StarvellLauncherApp:
         )
         self.btn_test_conn.pack(side="left")
 
-        # Поле результата проверки подключения
         self.check_box = tk.Text(
             self.tab_settings,
             height=6,
@@ -1189,7 +801,7 @@ class StarvellLauncherApp:
         self.restart_bot()
 
     # ------------------------------------------------------------------
-    # Управление дочерним процессом run.py poll
+    # Управление дочерним процессом main.py poll
     # ------------------------------------------------------------------
     def _is_running(self) -> bool:
         with self._proc_lock:
@@ -1212,7 +824,6 @@ class StarvellLauncherApp:
         if self._is_running():
             return
 
-        # Перечитываем .env, чтобы подхватить свежие настройки
         env_data: dict[str, str] = {}
         if self.env_path.exists():
             try:
@@ -1240,7 +851,7 @@ class StarvellLauncherApp:
         child_env["STARVELL_LAUNCHER"] = "1"
         child_env["STARVELL_NO_GUI"] = "1"
 
-        cmd = [sys.executable, str(ROOT / "run.py"), "poll"]
+        cmd = [sys.executable, str(MAIN_ENTRY), "poll"]
         popen_kwargs: dict[str, Any] = {
             "cwd": str(ROOT),
             "env": child_env,
@@ -1429,11 +1040,9 @@ class StarvellLauncherApp:
             self._warn_count += 1
             self._update_counters()
 
-        # Проверяем, находится ли скролл внизу, чтобы автопрокрутка не мешала читать вверх
         at_bottom = self.log_text.yview()[1] >= 0.98
         self.log_text.insert("end", line + "\n", tag)
 
-        # Ограничиваем число строк в Text-виджете
         line_count = int(self.log_text.index("end-1c").split(".")[0])
         if line_count > MAX_LOG_LINES:
             self.log_text.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
@@ -1461,7 +1070,7 @@ class StarvellLauncherApp:
         if self._update_running:
             return
         if starvell_updater is None:
-            self.messagebox.showerror("Обновление", "Модуль обновления starvell_updater.py недоступен.")
+            self.messagebox.showerror("Обновление", "Модуль обновления недоступен.")
             return
         self._update_running = True
         self.btn_update.configure(state="disabled", text="⏳ Проверка...")
@@ -1529,7 +1138,6 @@ class StarvellLauncherApp:
             self.stop_bot(restart_after=False)
 
         def _apply_worker() -> None:
-            # Ждём корректного завершения процесса бота
             for _ in range(25):
                 if not self._is_running():
                     break
@@ -1600,7 +1208,7 @@ class StarvellLauncherApp:
 
     def save_error_report(self) -> None:
         report = self._build_current_report()
-        target = ROOT / "storage" / "error_report.txt"
+        target = STORAGE_DIR / "error_report.txt"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(report, encoding="utf-8")
@@ -1637,7 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import tkinter  # noqa: F401
     except Exception as exc:
-        print(f"[ОШИБКА] Tkinter недоступен ({exc}). Используйте консольный запуск: python run.py", file=sys.stderr)
+        print(f"[ОШИБКА] Tkinter недоступен ({exc}). Используйте консольный запуск: python main.py", file=sys.stderr)
         return 2
 
     try:

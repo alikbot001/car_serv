@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import subprocess
@@ -16,8 +17,12 @@ from typing import Any, Callable
 
 import requests
 
+from cardinal.core.paths import DEFAULT_VERSION, PROJECT_ROOT
+
+log = logging.getLogger("starvell.updater")
+
 DEFAULT_UPDATE_REPO = "alikbot001/car_serv"
-USER_AGENT = "StarvellCardinal-Updater/3.0"
+USER_AGENT = "StarvellCardinal-Updater/3.1"
 
 _PROTECTED_TOP_DIRS = frozenset({
     "storage",
@@ -27,6 +32,24 @@ _PROTECTED_TOP_DIRS = frozenset({
     ".venv",
     ".git",
     "__pycache__",
+})
+
+OBSOLETE_V30_ROOT_FILES: frozenset[str] = frozenset({
+    "run.py",
+    "starvell_api.py",
+    "starvell_bindings.py",
+    "starvell_commission.py",
+    "starvell_compat.py",
+    "starvell_env.py",
+    "starvell_errors.py",
+    "starvell_features.py",
+    "starvell_launcher_gui.py",
+    "starvell_runtime.py",
+    "starvell_tg_ui.py",
+    "starvell_ui_kit.py",
+    "starvell_updater.py",
+    "starvell_web.py",
+    "README.md",
 })
 
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
@@ -54,7 +77,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 def read_local_version(root: Path) -> dict[str, Any]:
     """Читает локальный version.json (UTF-8 с поддержкой BOM), при ошибке возвращает fallback."""
-    fallback = {"version": "3.0.0", "build": 0, "changelog": ""}
+    fallback = {"version": DEFAULT_VERSION, "build": 0, "changelog": ""}
     vpath = Path(root) / "version.json"
     if not vpath.is_file():
         return dict(fallback)
@@ -116,9 +139,7 @@ def _detect_single_root_prefix(all_parts: list[list[str]]) -> str | None:
     if not non_empty:
         return None
     first = non_empty[0][0]
-    # Все элементы должны начинаться с одного корня и либо быть самой этой папкой, либо лежать внутри неё
     if all(p[0] == first for p in non_empty) and any(len(p) >= 2 for p in non_empty):
-        # Проверяем, что нет файлов прямо на верхнем уровне с этим же именем (кроме директории)
         return first
     return None
 
@@ -165,6 +186,47 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, preserve_sh_exec: bool = Tru
         except OSError:
             pass
         raise
+
+
+def _cleanup_obsolete_root_files(
+    root_path: Path,
+    written_rel_paths: set[str],
+    *,
+    emit: Callable[[str], None] | None = None,
+) -> int:
+    """Безопасно удаляет устаревшие плоские файлы v3.0.x из корня после перехода на cardinal/ + main.py."""
+    resolved_root = Path(root_path).resolve()
+    if not ((resolved_root / "main.py").is_file() and (resolved_root / "cardinal" / "__init__.py").is_file()):
+        return 0
+
+    written_norm = {p.replace("\\", "/").strip("/") for p in (written_rel_paths or set())}
+    cleaned_count = 0
+
+    for name in sorted(OBSOLETE_V30_ROOT_FILES):
+        if name in written_norm or is_protected_path(name):
+            continue
+        direct = resolved_root / name
+        if not (direct.exists() or direct.is_symlink()):
+            continue
+        try:
+            candidate = direct.resolve()
+        except OSError:
+            continue
+        if candidate.parent != resolved_root:
+            continue
+        if not (direct.is_file() or direct.is_symlink()):
+            continue
+        try:
+            direct.unlink()
+            cleaned_count += 1
+        except OSError as exc:
+            log.warning("Не удалось удалить устаревший файл %s: %s", name, exc)
+            if callable(emit):
+                emit(f"Предупреждение: не удалось удалить устаревший файл {name} ({exc}).")
+
+    if cleaned_count > 0 and callable(emit):
+        emit(f"Удалено устаревших корневых файлов v3.0.x: {cleaned_count}.")
+    return cleaned_count
 
 
 def check_for_updates(root: Path, timeout: float = 10.0) -> dict[str, Any]:
@@ -263,6 +325,18 @@ def apply_update(
             except Exception:
                 pass
 
+    def _err(msg: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "updated_files": 0,
+            "cleaned_files": 0,
+            "remote_version": "",
+            "remote_build": 0,
+            "changelog": "",
+            "needs_restart": False,
+            "error": msg,
+        }
+
     root_path = Path(root).resolve()
     repo = get_update_repo()
     zip_url = f"https://github.com/{repo}/archive/refs/heads/main.zip"
@@ -278,36 +352,15 @@ def apply_update(
             headers={"User-Agent": USER_AGENT},
         )
         if resp.status_code != 200:
-            return {
-                "ok": False,
-                "updated_files": 0,
-                "remote_version": "",
-                "remote_build": 0,
-                "changelog": "",
-                "needs_restart": False,
-                "error": f"Не удалось скачать архив обновления (HTTP {resp.status_code}).",
-            }
+            return _err(f"Не удалось скачать архив обновления (HTTP {resp.status_code}).")
         archive_bytes = resp.content
     except requests.Timeout:
-        return {
-            "ok": False,
-            "updated_files": 0,
-            "remote_version": "",
-            "remote_build": 0,
-            "changelog": "",
-            "needs_restart": False,
-            "error": "Превышено время ожидания при скачивании архива обновления.",
-        }
+        return _err("Превышено время ожидания при скачивании архива обновления.")
     except requests.RequestException as exc:
-        return {
-            "ok": False,
-            "updated_files": 0,
-            "remote_version": "",
-            "remote_build": 0,
-            "changelog": "",
-            "needs_restart": False,
-            "error": f"Ошибка сети при скачивании обновления: {exc}",
-        }
+        return _err(f"Ошибка сети при скачивании обновления: {exc}")
+
+    written_rel_paths: set[str] = set()
+    updated_count = 0
 
     with tempfile.TemporaryDirectory(prefix="starvell_upd_") as tmp_dir:
         zip_path = Path(tmp_dir) / "update.zip"
@@ -317,15 +370,7 @@ def apply_update(
             with zipfile.ZipFile(zip_path, "r") as zf:
                 infos = zf.infolist()
                 if not infos:
-                    return {
-                        "ok": False,
-                        "updated_files": 0,
-                        "remote_version": "",
-                        "remote_build": 0,
-                        "changelog": "",
-                        "needs_restart": False,
-                        "error": "Архив обновления пуст.",
-                    }
+                    return _err("Архив обновления пуст.")
 
                 # Шаг 1: строгая проверка всех элементов архива на Zip-Slip ДО извлечения
                 parsed_entries: list[tuple[zipfile.ZipInfo, list[str]]] = []
@@ -355,41 +400,20 @@ def apply_update(
                     files_to_write.append((info, rel_str, dest))
 
                 _emit(f"Распаковываю и обновляю файлы ({len(files_to_write)})...")
-                updated_count = 0
                 for info, rel_str, dest in files_to_write:
                     data = zf.read(info)
                     _atomic_write_bytes(dest, data, preserve_sh_exec=True)
+                    written_rel_paths.add(rel_str)
                     updated_count += 1
         except zipfile.BadZipFile:
-            return {
-                "ok": False,
-                "updated_files": 0,
-                "remote_version": "",
-                "remote_build": 0,
-                "changelog": "",
-                "needs_restart": False,
-                "error": "Скачанный архив обновления повреждён (некорректный ZIP).",
-            }
+            return _err("Скачанный архив обновления повреждён (некорректный ZIP).")
         except ValueError as exc:
-            return {
-                "ok": False,
-                "updated_files": 0,
-                "remote_version": "",
-                "remote_build": 0,
-                "changelog": "",
-                "needs_restart": False,
-                "error": f"Обновление заблокировано системой безопасности: {exc}",
-            }
+            return _err(f"Обновление заблокировано системой безопасности: {exc}")
         except Exception as exc:
-            return {
-                "ok": False,
-                "updated_files": 0,
-                "remote_version": "",
-                "remote_build": 0,
-                "changelog": "",
-                "needs_restart": False,
-                "error": f"Ошибка при распаковке обновления: {exc}",
-            }
+            return _err(f"Ошибка при распаковке обновления: {exc}")
+
+    # Шаг 2.5: безопасная очистка устаревших корневых файлов v3.0.x при переходе на cardinal/ + main.py
+    cleaned_count = _cleanup_obsolete_root_files(root_path, written_rel_paths, emit=_emit)
 
     # Шаг 3: обновляем Python-зависимости, если requirements.txt изменился
     new_req_bytes = req_file.read_bytes() if req_file.is_file() else None
@@ -413,6 +437,7 @@ def apply_update(
     return {
         "ok": True,
         "updated_files": updated_count,
+        "cleaned_files": cleaned_count,
         "remote_version": new_ver["version"],
         "remote_build": new_ver["build"],
         "changelog": new_ver["changelog"],
@@ -432,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         help="не запускать pip install при изменении requirements.txt",
     )
     args = parser.parse_args(argv)
-    root = Path(__file__).resolve().parent
+    root = PROJECT_ROOT
 
     if args.check:
         res = check_for_updates(root)

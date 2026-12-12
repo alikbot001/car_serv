@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from cardinal.core.paths import RUNTIME_DB_PATH
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS offers (
     offer_id     TEXT PRIMARY KEY,
@@ -105,7 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_chats_peer ON chats(peer_public_id, updated_ts DE
 
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path = RUNTIME_DB_PATH):
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 if [ -x ".venv/bin/python" ]; then
-    exec .venv/bin/python starvell_updater.py --apply "$@"
+    exec .venv/bin/python -m cardinal.core.updater --apply "$@"
 else
-    exec python3 starvell_updater.py --apply "$@"
+    exec python3 -m cardinal.core.updater --apply "$@"
 fi

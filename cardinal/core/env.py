@@ -9,6 +9,8 @@ import threading
 import time
 from pathlib import Path
 
+from cardinal.core.paths import ENV_PATH
+
 _TARGET_COOKIE_KEYS = {"session", "sid"}
 _ENV_KEY_MAP = {
     "session": "session",
@@ -141,9 +143,9 @@ def _parse_env_value(raw_val: str) -> str:
     return val
 
 
-def load_env(path: Path | str = ".env", *, override: bool = False) -> dict[str, str]:
+def load_env(path: Path | str | None = None, *, override: bool = False) -> dict[str, str]:
     """Читает .env с корректным unescaping кавычек, export-префиксом и inline-комментариями."""
-    env_path = Path(path)
+    env_path = ENV_PATH if path is None else Path(path)
     loaded: dict[str, str] = {}
     if not env_path.exists():
         return loaded

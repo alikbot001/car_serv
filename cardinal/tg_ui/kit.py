@@ -15,7 +15,9 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Sequence
 
-from starvell_errors import format_user_error
+from cardinal.core.env import mask_secret
+from cardinal.core.errors import format_user_error
+from cardinal.core.paths import APP_VERSION as STARVELL_VERSION, ASSETS_DIR as _ASSETS_DIR
 
 log = logging.getLogger("starvell.ui_kit")
 
@@ -135,7 +137,6 @@ _GLYPH_FALLBACKS: dict[str, str] = {
     "»": '"',
 }
 
-_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _WIN_FONTS_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 _FONT_BOLD_CANDIDATES = (
@@ -2780,3 +2781,261 @@ def edit_progress_status(
     except Exception as exc:
         log.debug("edit_progress_status suppressed error: %s", exc)
         return False
+
+
+# ============================================================================
+# Общие константы и чистые хелперы Telegram UI (реэкспортируются controller.py)
+# ============================================================================
+
+import hashlib as _hashlib
+
+_OFFERS_PER_PAGE = 6
+_CHATS_PER_PAGE = 6
+_PLUGINS_PER_PAGE = 6
+_RULES_PER_PAGE = 6
+_BL_PER_PAGE = 6
+_PLUGIN_MAX_BYTES = 2 * 1024 * 1024
+_PLUGIN_FILENAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}\.py$")
+_BUMP_INTERVAL_PRESETS: tuple[int, ...] = (60, 120, 240, 360)
+_FSM_TTL_SEC = 600.0
+_SECRET_INLINE_RE = re.compile(
+    r"""(?i)(session|sid|api[_-]?key|token|authorization|cookie)\s*[:=]\s*[^\s;,"']+"""
+)
+_UUID_LIKE_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_TOGGLE_KEY_MAP: dict[str, str] = {
+    "eo": "eternal_online",
+    "ab": "auto_bump",
+    "ar": "auto_reply",
+    "arest": "auto_restore",
+    "adis": "auto_disable",
+    "arev": "auto_review_reply",
+    "aresp": "auto_responder",
+    "nm": "notify_messages",
+    "no": "notify_orders",
+    "nr": "notify_reviews",
+    "ne": "notify_errors",
+}
+
+_FALLBACK_CACHE_LOCK = threading.RLock()
+
+
+def _esc(val: Any) -> str:
+    return _html.escape(str(val if val is not None else ""), quote=True)
+
+
+def _fmt_price_rub(offer_or_val: Any) -> str:
+    """Форматирует цену в рублях без обнуления субрублёвых цен (0.15 ₽, 24.8 ₽, 1210 ₽)."""
+    val = 0.0
+    if isinstance(offer_or_val, dict):
+        raw_price = offer_or_val.get("price")
+        try:
+            val = float(raw_price) if raw_price is not None and raw_price != "" else 0.0
+        except (TypeError, ValueError):
+            val = 0.0
+        if not math.isfinite(val) or val <= 0.0:
+            raw_base = offer_or_val.get("basePrice")
+            if raw_base is not None and raw_base != "":
+                try:
+                    base_num = float(raw_base)
+                    if math.isfinite(base_num) and base_num > 0.0:
+                        val = base_num / 100.0
+                except (TypeError, ValueError):
+                    pass
+    else:
+        try:
+            val = float(offer_or_val) if offer_or_val is not None and offer_or_val != "" else 0.0
+        except (TypeError, ValueError):
+            val = 0.0
+
+    if not math.isfinite(val) or val <= 0.0:
+        return "0 ₽"
+    if 0.0 < val < 1.0:
+        formatted = f"{val:.4f}".rstrip("0").rstrip(".")
+        if not formatted or formatted == "0":
+            formatted = f"{val:.6f}".rstrip("0").rstrip(".")
+        return f"{formatted} ₽"
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val))} ₽"
+    return f"{val:.2f}".rstrip("0").rstrip(".") + " ₽"
+
+
+def _trim_text(val: Any, limit: int, *, single_line: bool = True) -> str:
+    """Обрезает текст по границе слова с аккуратным многоточием без разрыва слов."""
+    raw = str(val if val is not None else "")
+    s = " ".join(raw.split()) if single_line else raw.strip()
+    if limit <= 0 or len(s) <= limit:
+        return s
+    if limit == 1:
+        return "…"
+    cut = s[: limit - 1]
+    sep = max(cut.rfind(" "), cut.rfind("\n"))
+    if sep >= max(1, int((limit - 1) * 0.5)):
+        cut = cut[:sep]
+    cut = cut.rstrip(" ,;:-—–./\n")
+    return f"{cut}…" if cut else f"{s[: limit - 1]}…"
+
+
+def _btn(text: str, callback_data: str, style: str | None = None) -> Any:
+    """Создаёт InlineKeyboardButton с проверкой 64 байт и безопасной поддержкой Bot API 9.4+ style."""
+    return make_button(text, callback_data=callback_data, style=style)
+
+
+def _url_btn(text: str, url: str) -> Any:
+    return make_button(text, url=url)
+
+
+def _truncate_html(text: str, limit: int = 4096) -> str:
+    """Делегирует обрезку HTML в единый UTF-16-совместимый движок truncate_tg_html."""
+    return truncate_tg_html(text, max_len=limit)
+
+
+def _short_cb_key(raw: str) -> str:
+    return _hashlib.sha1(str(raw).encode("utf-8")).hexdigest()[:10]
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        res = float(val)
+        return res if math.isfinite(res) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _redact_secrets(text: str) -> str:
+    s = str(text or "")
+    for env_key in ("STARVELL_API_KEY", "STARVELL_SESSION", "STARVELL_SID", "TG_BOT_TOKEN"):
+        secret = (os.environ.get(env_key) or "").strip()
+        if len(secret) >= 6 and secret in s:
+            s = s.replace(secret, mask_secret(secret))
+    s = _SECRET_INLINE_RE.sub(lambda m: f"{m.group(1)}=***", s)
+    return s
+
+
+def _sanitize_pycompile_error(exc: Exception, display_name: str) -> str:
+    """Извлекает безопасное описание синтаксической ошибки без внутренних путей ФС."""
+    inner = getattr(exc, "exc_value", None)
+    if isinstance(inner, SyntaxError):
+        msg = inner.msg or "Синтаксическая ошибка"
+        lineno = getattr(inner, "lineno", None)
+        if lineno:
+            return f"{display_name}, строка {lineno}: {msg}"
+        return f"{display_name}: {msg}"
+    raw = str(exc)
+    raw = re.sub(r'File "[^"]+"', f'File "{display_name}"', raw)
+    raw = re.sub(r"""/[^\s:"']+\.py""", display_name, raw)
+    return _trim_text(_redact_secrets(raw), 240)
+
+
+class _TTLStateStore(dict):
+    """Потокобезопасное FSM-хранилище с TTL и изоляцией по (chat_id, user_id),
+    обратно совместимое с dict-интерфейсом по chat_id."""
+
+    def __init__(self, default_ttl: float = _FSM_TTL_SEC) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._default_ttl = float(default_ttl)
+        self._entries: dict[tuple[int, int] | int, tuple[str, float]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [k for k, (_, exp) in self._entries.items() if exp <= now]
+        for k in expired:
+            self._entries.pop(k, None)
+
+    def set_state(self, chat_id: int, user_id: int | None, state: str, ttl: float | None = None) -> None:
+        exp = time.monotonic() + (self._default_ttl if ttl is None else float(ttl))
+        uid = chat_id if user_id is None else user_id
+        with self._lock:
+            self._prune_locked(time.monotonic())
+            self._entries[(chat_id, uid)] = (str(state), exp)
+            self._entries.pop(chat_id, None)
+
+    def get_state(self, chat_id: int, user_id: int | None = None) -> str | None:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            if user_id is not None:
+                item = self._entries.get((chat_id, user_id))
+                if item is not None:
+                    return item[0]
+                legacy = self._entries.get(chat_id)
+                return legacy[0] if legacy is not None else None
+            item = self._entries.get((chat_id, chat_id))
+            if item is not None:
+                return item[0]
+            legacy = self._entries.get(chat_id)
+            if legacy is not None:
+                return legacy[0]
+            for k, v in self._entries.items():
+                if isinstance(k, tuple) and k[0] == chat_id:
+                    return v[0]
+            return None
+
+    def clear_state(self, chat_id: int, user_id: int | None = None) -> bool:
+        removed = False
+        with self._lock:
+            if user_id is not None:
+                if self._entries.pop((chat_id, user_id), None) is not None:
+                    removed = True
+                if self._entries.pop(chat_id, None) is not None:
+                    removed = True
+            else:
+                if self._entries.pop(chat_id, None) is not None:
+                    removed = True
+                to_del = [k for k in self._entries if isinstance(k, tuple) and k[0] == chat_id]
+                for k in to_del:
+                    self._entries.pop(k, None)
+                    removed = True
+        return removed
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        exp = time.monotonic() + self._default_ttl
+        with self._lock:
+            if isinstance(key, tuple) and len(key) == 2:
+                self._entries[(int(key[0]), int(key[1]))] = (str(value), exp)
+            else:
+                cid = int(key)
+                self._entries[(cid, cid)] = (str(value), exp)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if isinstance(key, tuple) and len(key) == 2:
+            res = self.get_state(int(key[0]), int(key[1]))
+        else:
+            res = self.get_state(int(key), None)
+        return default if res is None else res
+
+    def __getitem__(self, key: Any) -> str:
+        val = self.get(key, None)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __contains__(self, key: object) -> bool:
+        try:
+            return self.get(key, None) is not None
+        except Exception:
+            return False
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        prev = self.get(key, None)
+        if isinstance(key, tuple) and len(key) == 2:
+            self.clear_state(int(key[0]), int(key[1]))
+        else:
+            self.clear_state(int(key), None)
+        return default if prev is None else prev
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()

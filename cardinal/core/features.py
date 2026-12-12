@@ -1,4 +1,4 @@
-"""Встроенный движок функций Starvell Cardinal v3.0.0: автоответчик, отзывы, автовосстановление лотов, алерты."""
+"""Встроенный движок функций Starvell Cardinal v3.1.0: автоответчик, отзывы, автовосстановление лотов, алерты."""
 from __future__ import annotations
 
 import html
@@ -8,8 +8,8 @@ import threading
 import time
 from typing import Any
 
-from starvell_api import rub_to_kopeks
-from starvell_compat import MessageTypes
+from cardinal.api.seller_api import rub_to_kopeks
+from cardinal.core.compat import MessageTypes
 
 log = logging.getLogger("starvell.features")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")

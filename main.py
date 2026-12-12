@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""CLI рантайма Starvell Cardinal v3.0.0.
+"""CLI рантайма Starvell Cardinal v3.1.0.
 
-    python run.py                               # запуск (с мастером настройки при первом запуске)
-    python run.py --gui                         # графический лаунчер и просмотр ошибок (Windows/Desktop)
-    python run.py --setup                       # интерактивный мастер настройки .env
-    python run.py status                        # аккаунт и баланс
-    python run.py offers                        # привязанные лоты (локальное зеркало)
-    python run.py web-offers                    # синхронизировать и показать живые лоты со Starvell
-    python run.py create-offer --category ...   # создать новый лот через веб-сессию
-    python run.py delete-offer <offerId>        # удалить лот на Starvell
-    python run.py categories [game_slug]        # показать категории Starvell
-    python run.py bind <offerId> --title ... --price 149.90 --stock 10
-    python run.py unbind <offerId>
-    python run.py sync [offerId]
-    python run.py check <plugin.py>             # совместимость файла плагина
-    python run.py poll [--once] [--interval 10]
+    python main.py                               # запуск (с мастером настройки при первом запуске)
+    python main.py --gui                         # графический лаунчер и просмотр ошибок (Windows/Desktop)
+    python main.py --setup                       # интерактивный мастер настройки .env
+    python main.py status                        # аккаунт и баланс
+    python main.py offers                        # привязанные лоты (локальное зеркало)
+    python main.py web-offers                    # синхронизировать и показать живые лоты со Starvell
+    python main.py create-offer --category ...   # создать новый лот через веб-сессию
+    python main.py delete-offer <offerId>        # удалить лот на Starvell
+    python main.py categories [game_slug]        # показать категории Starvell
+    python main.py bind <offerId> --title ... --price 149.90 --stock 10
+    python main.py unbind <offerId>
+    python main.py sync [offerId]
+    python main.py check <plugin.py>             # совместимость файла плагина
+    python main.py update [--check | --apply]    # проверка и установка обновлений
+    python main.py poll [--once] [--interval 10]
 """
 from __future__ import annotations
 
@@ -27,14 +28,25 @@ import signal
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+_SCRIPT_ROOT = Path(__file__).resolve().parent
+if str(_SCRIPT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_ROOT))
 
-from starvell_env import load_env as _load_env_file, mask_secret, update_env_file  # noqa: E402
+import cardinal  # noqa: E402, F401 — регистрирует legacy-алиасы starvell_*
+from cardinal.core.env import load_env as _load_env_file, mask_secret, update_env_file  # noqa: E402
+from cardinal.core.paths import (  # noqa: E402
+    APP_VERSION,
+    ENV_PATH,
+    PLUGINS_DIR,
+    PROJECT_ROOT,
+    RUNTIME_DB_PATH,
+)
+
+ROOT = PROJECT_ROOT
 
 
 def load_env(*, override: bool = False) -> dict[str, str]:
-    return _load_env_file(ROOT / ".env", override=override)
+    return _load_env_file(ENV_PATH, override=override)
 
 
 load_env()
@@ -46,9 +58,9 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         except Exception:
             pass
 
-from starvell_api import SellerAPI, SellerApiError, kopeks_to_rub, rub_str, rub_to_kopeks  # noqa: E402
-from starvell_compat import install_stubs  # noqa: E402
-from starvell_runtime import StarvellCardinal  # noqa: E402
+from cardinal.api.seller_api import SellerAPI, SellerApiError, kopeks_to_rub, rub_str, rub_to_kopeks  # noqa: E402
+from cardinal.core.compat import install_stubs  # noqa: E402
+from cardinal.core.runtime import StarvellCardinal  # noqa: E402
 
 
 def _default_poll_interval() -> float:
@@ -72,13 +84,12 @@ def _print_api_key_setup_guide() -> None:
     print(
         "Ошибка: не задан STARVELL_API_KEY (файл .env отсутствует или ключ пуст).\n"
         "Первоначальная настройка:\n"
-        "  • Интерактивно: запустите python run.py --setup\n"
+        "  • Интерактивно: запустите python main.py --setup\n"
         "  • Вручную: скопируйте .env.example -> .env и укажите STARVELL_API_KEY=<ваш ключ продавца Starvell>\n"
         "  • (Опционально) Укажите TG_BOT_TOKEN и TG_ADMIN_ID для управления через Telegram\n"
-        "  • Повторите запуск: python run.py poll",
+        "  • Повторите запуск: python main.py poll",
         file=sys.stderr,
     )
-
 
 
 def _clean_console_input(prompt: str) -> str:
@@ -111,7 +122,7 @@ def _run_gui_setup_wizard(target_env: Path, existing: dict[str, str]) -> bool | 
     except Exception:
         return None
 
-    root.title("Starvell Cardinal v3.0.0 — Настройка")
+    root.title(f"Starvell Cardinal v{APP_VERSION} — Настройка")
     root.geometry("580x560")
     root.resizable(False, False)
 
@@ -127,7 +138,7 @@ def _run_gui_setup_wizard(target_env: Path, existing: dict[str, str]) -> bool | 
 
     tk.Label(
         frame,
-        text="Starvell Cardinal v3.0.0 — Первичная настройка",
+        text=f"Starvell Cardinal v{APP_VERSION} — Первичная настройка",
         font=("Segoe UI", 13, "bold"),
         anchor="w",
     ).pack(fill="x", pady=(0, 4))
@@ -169,7 +180,7 @@ def _run_gui_setup_wizard(target_env: Path, existing: dict[str, str]) -> bool | 
         ent = tk.Entry(frame, textvariable=var, font=("Consolas", 10))
         ent.pack(fill="x", ipady=4, pady=(0, 4))
         try:
-            from starvell_launcher_gui import _install_universal_hotkeys
+            from cardinal.launcher.gui import _install_universal_hotkeys
             _install_universal_hotkeys(ent, readonly=False)
         except Exception:
             pass
@@ -257,8 +268,8 @@ def _run_gui_setup_wizard(target_env: Path, existing: dict[str, str]) -> bool | 
 
 
 def run_setup_wizard(env_path: Path | None = None) -> bool:
-    """Интерактивный мастер первоначальной настройки .env для Starvell Cardinal v3.0.0."""
-    target_env = env_path or (ROOT / ".env")
+    """Интерактивный мастер первоначальной настройки .env для Starvell Cardinal."""
+    target_env = env_path or ENV_PATH
     existing: dict[str, str] = {}
     if target_env.exists():
         existing = _load_env_file(target_env, override=False)
@@ -268,7 +279,7 @@ def run_setup_wizard(env_path: Path | None = None) -> bool:
         return gui_res
 
     print("\n" + "=" * 60)
-    print("  Starvell Cardinal v3.0.0 — Мастер первоначальной настройки")
+    print(f"  Starvell Cardinal v{APP_VERSION} — Мастер первоначальной настройки")
     print("=" * 60)
     print("Файл конфигурации:", target_env)
     print("Нажмите Ctrl+C в любой момент, чтобы отменить настройку.\n")
@@ -336,13 +347,17 @@ def run_setup_wizard(env_path: Path | None = None) -> bool:
         print("   Открывают управление лотами на сайте, автоподнятие и синхронизацию комиссий.")
         print("   Можно пропустить сейчас и задать позже прямо в Telegram-панели.")
         if cur_session:
-            raw_session = _clean_console_input(f"   STARVELL_SESSION [Enter = оставить {mask_secret(cur_session)}, '-' = очистить]: ").strip()
+            raw_session = _clean_console_input(
+                f"   STARVELL_SESSION [Enter = оставить {mask_secret(cur_session)}, '-' = очистить]: "
+            ).strip()
             starvell_session = "" if raw_session == "-" else (raw_session or cur_session)
         else:
             starvell_session = _clean_console_input("   STARVELL_SESSION (Enter — пропустить): ").strip()
 
         if cur_sid:
-            raw_sid = _clean_console_input(f"   STARVELL_SID [Enter = оставить {mask_secret(cur_sid)}, '-' = очистить]: ").strip()
+            raw_sid = _clean_console_input(
+                f"   STARVELL_SID [Enter = оставить {mask_secret(cur_sid)}, '-' = очистить]: "
+            ).strip()
             starvell_sid = "" if raw_sid == "-" else (raw_sid or cur_sid)
         else:
             starvell_sid = _clean_console_input("   STARVELL_SID (Enter — пропустить): ").strip()
@@ -383,11 +398,13 @@ def run_setup_wizard(env_path: Path | None = None) -> bool:
     return True
 
 
-def build(plugins_dir: str = "plugins") -> StarvellCardinal:
+def build(plugins_dir: str | Path = PLUGINS_DIR) -> StarvellCardinal:
+    p = Path(plugins_dir)
+    resolved_plugins = p if p.is_absolute() else (PROJECT_ROOT / p)
     return StarvellCardinal(
         api_key=os.environ.get("STARVELL_API_KEY"),
-        db_path=ROOT / "storage" / "runtime.db",
-        plugins_dir=ROOT / plugins_dir,
+        db_path=RUNTIME_DB_PATH,
+        plugins_dir=resolved_plugins,
     )
 
 
@@ -411,27 +428,31 @@ def cmd_status(_: argparse.Namespace) -> int:
             except Exception:
                 pass
     print(f"аккаунт: {me['username']} ({me['publicId']})")
-    print(f"баланс: {kopeks_to_rub(balance['rubBalance'])} ₽"
-          f" | в холде: {kopeks_to_rub(balance['heldRubBalance'])} ₽"
-          f" | к выводу: {kopeks_to_rub(balance['withdrawableRubBalance'])} ₽")
+    print(
+        f"баланс: {kopeks_to_rub(balance['rubBalance'])} ₽"
+        f" | в холде: {kopeks_to_rub(balance['heldRubBalance'])} ₽"
+        f" | к выводу: {kopeks_to_rub(balance['withdrawableRubBalance'])} ₽"
+    )
     print(f"USDT/RUB для вывода: {rate.get('course')}")
     print(f"последних заказов: {len(orders.get('data') or [])}, есть ещё: {orders.get('hasMore')}")
     return 0
 
 
 def cmd_offers(_: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        rows = cardinal.store.offers()
+        rows = cardinal_app.store.offers()
         if not rows:
-            print("привязок нет. Создайте лот на сайте и выполните: python run.py bind <offerId>")
+            print("привязок нет. Создайте лот на сайте и выполните: python main.py bind <offerId>")
             return 0
         for row in rows:
-            print(f"{row['offer_id']}  {kopeks_to_rub(row['price_kopeks']):>10} ₽  "
-                  f"наличие={row['availability']}  активен={row['is_active']}  {row['title']}")
+            print(
+                f"{row['offer_id']}  {kopeks_to_rub(row['price_kopeks']):>10} ₽  "
+                f"наличие={row['availability']}  активен={row['is_active']}  {row['title']}"
+            )
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_bind(args: argparse.Namespace) -> int:
@@ -446,7 +467,7 @@ def cmd_bind(args: argparse.Namespace) -> int:
             print(f"ошибка разбора --extra JSON: {exc}", file=sys.stderr)
             return 1
 
-    cardinal = build()
+    cardinal_app = build()
     try:
         price_k = rub_to_kopeks(args.price) if args.price is not None else 0
         if not args.no_push:
@@ -458,9 +479,9 @@ def cmd_bind(args: argparse.Namespace) -> int:
             if args.inactive:
                 payload["isActive"] = False
             if payload:
-                cardinal.api.offer_partial_update(args.offer_id, **payload)
+                cardinal_app.api.offer_partial_update(args.offer_id, **payload)
                 print(f"на сайте обновлено: {payload}")
-        cardinal.store.bind_offer(
+        cardinal_app.store.bind_offer(
             args.offer_id,
             title=args.title or "",
             node=args.node or "",
@@ -472,35 +493,35 @@ def cmd_bind(args: argparse.Namespace) -> int:
         print(f"привязано: {args.offer_id}")
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_unbind(args: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        cardinal.store.unbind_offer(args.offer_id)
+        cardinal_app.store.unbind_offer(args.offer_id)
         print(f"отвязано: {args.offer_id}")
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        ids = [args.offer_id] if args.offer_id else [row["offer_id"] for row in cardinal.store.offers()]
+        ids = [args.offer_id] if args.offer_id else [row["offer_id"] for row in cardinal_app.store.offers()]
         if not ids:
             print("нечего синхронизировать")
             return 0
         for offer_id in ids:
             try:
-                cardinal.sync_offer(offer_id)
+                cardinal_app.sync_offer(offer_id)
                 print(f"ok: {offer_id}")
             except Exception as exc:
                 print(f"ошибка {offer_id}: {exc}")
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -536,11 +557,26 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_poll(args: argparse.Namespace) -> int:
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+def cmd_update(args: argparse.Namespace) -> int:
+    from cardinal.core.updater import main as updater_main
 
-    env_file = ROOT / ".env"
+    upd_argv: list[str] = []
+    if args.apply:
+        upd_argv.append("--apply")
+    else:
+        upd_argv.append("--check")
+    if args.no_reqs:
+        upd_argv.append("--no-reqs")
+    return updater_main(upd_argv)
+
+
+def cmd_poll(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    env_file = ENV_PATH
     api_missing = not (os.environ.get("STARVELL_API_KEY") or "").strip()
     env_missing = not env_file.exists()
 
@@ -558,14 +594,14 @@ def cmd_poll(args: argparse.Namespace) -> int:
     raw_interval = args.interval if args.interval is not None else _default_poll_interval()
     interval = max(1.0, float(raw_interval))
     try:
-        cardinal = build(args.plugins)
+        cardinal_app = build(args.plugins)
     except (ValueError, RuntimeError, SellerApiError) as exc:
         print(f"ошибка запуска Starvell Cardinal: {exc}", file=sys.stderr)
         return 1
 
     def _handle_signal(signum, _frame) -> None:
         logging.getLogger("starvell.run").info("получен сигнал %s — завершаю работу...", signum)
-        cardinal._stop_event.set()
+        cardinal_app._stop_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -573,37 +609,40 @@ def cmd_poll(args: argparse.Namespace) -> int:
         except (ValueError, OSError):
             pass
 
-    print(f"аккаунт: {cardinal.username} ({cardinal.public_id})")
+    print(f"аккаунт: {cardinal_app.username} ({cardinal_app.public_id})")
     try:
-        cardinal.start(interval=interval, once=args.once)
+        cardinal_app.start(interval=interval, once=args.once)
     except KeyboardInterrupt:
-        cardinal.stop()
+        cardinal_app.stop()
     return 0
 
 
 def cmd_web_offers(_: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        offers = cardinal.account.sync_from_web()
+        offers = cardinal_app.account.sync_from_web()
         if not offers:
             print("лотов на Starvell не найдено")
             return 0
         for o in offers:
             st = "ACTIVE" if o["isActive"] else "INACTIVE"
             title = o["briefDescription"] or o["description"][:60].replace(chr(10), " ")
-            print(f"{o['publicId']} [{st:8}] cat={o['categoryId']} {o['price']:>8.2f} ₽ stock={o['availability']} | {title}")
+            print(
+                f"{o['publicId']} [{st:8}] cat={o['categoryId']} {o['price']:>8.2f} ₽ "
+                f"stock={o['availability']} | {title}"
+            )
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_create_offer(args: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        if not cardinal.web:
+        if not cardinal_app.web:
             print("ошибка: STARVELL_SESSION / STARVELL_SID не заданы в .env")
             return 1
-        res = cardinal.web.create_offer(
+        res = cardinal_app.web.create_offer(
             category_id=args.category,
             sub_category_id=args.subcategory,
             price=args.price,
@@ -614,43 +653,47 @@ def cmd_create_offer(args: argparse.Namespace) -> int:
         )
         pub_id = res.get("publicId")
         if pub_id:
-            cardinal.store.bind_offer(
-                pub_id, title=args.title, node=str(args.category),
-                price_kopeks=rub_to_kopeks(args.price), availability=args.stock, is_active=not args.inactive
+            cardinal_app.store.bind_offer(
+                pub_id,
+                title=args.title,
+                node=str(args.category),
+                price_kopeks=rub_to_kopeks(args.price),
+                availability=args.stock,
+                is_active=not args.inactive,
             )
         print(json.dumps(res, ensure_ascii=False))
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_delete_offer(args: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        cardinal.account.delete_lot(args.offer_id)
+        cardinal_app.account.delete_lot(args.offer_id)
         print(f"удалено: {args.offer_id}")
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def cmd_categories(args: argparse.Namespace) -> int:
-    cardinal = build()
+    cardinal_app = build()
     try:
-        if not cardinal.web:
+        if not cardinal_app.web:
             print("ошибка: STARVELL_SESSION / STARVELL_SID не заданы в .env")
             return 1
         slugs = [args.game] if args.game else ["telegram", "chatgpt", "discord", "tiktok", "spotify", "youtube"]
         for sl in slugs:
-            cats = cardinal.web.list_game_categories(sl)
+            cats = cardinal_app.web.list_game_categories(sl)
             print(f"{sl}:", [(c["id"], c["name"]) for c in cats])
         return 0
     finally:
-        cardinal.stop()
+        cardinal_app.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Starvell Cardinal v3.0.0 — seller API runtime")
+    parser = argparse.ArgumentParser(description=f"Starvell Cardinal v{APP_VERSION} — seller API runtime")
     parser.add_argument("--gui", action="store_true", help="запустить графический лаунчер и окно ошибок")
     parser.add_argument("--setup", action="store_true", help="запустить интерактивный мастер настройки .env")
     sub = parser.add_subparsers(dest="cmd", required=False)
@@ -681,15 +724,24 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("plugin")
     check.set_defaults(func=cmd_check)
 
+    upd = sub.add_parser("update", help="проверить или установить обновление Starvell Cardinal")
+    upd_mode = upd.add_mutually_exclusive_group(required=False)
+    upd_mode.add_argument("--check", action="store_true", help="проверить наличие обновлений (по умолчанию)")
+    upd_mode.add_argument("--apply", action="store_true", help="скачать и установить обновление")
+    upd.add_argument("--no-reqs", action="store_true", help="не запускать pip install при изменении requirements.txt")
+    upd.set_defaults(func=cmd_update)
+
     poll = sub.add_parser("poll", help="опрос заказов и сообщений")
     poll.add_argument("--once", action="store_true")
     poll.add_argument("--interval", type=float, default=None)
-    poll.add_argument("--plugins", default="plugins")
+    poll.add_argument("--plugins", default=str(PLUGINS_DIR))
     poll.add_argument("-v", "--verbose", action="store_true")
     poll.add_argument("--setup", action="store_true", help="запустить интерактивный мастер настройки .env")
     poll.set_defaults(func=cmd_poll)
 
-    sub.add_parser("web-offers", help="синхронизировать и показать живые лоты со Starvell").set_defaults(func=cmd_web_offers)
+    sub.add_parser("web-offers", help="синхронизировать и показать живые лоты со Starvell").set_defaults(
+        func=cmd_web_offers
+    )
 
     co = sub.add_parser("create-offer", help="создать новый лот на Starvell через веб-сессию")
     co.add_argument("--category", type=int, required=True)
@@ -711,13 +763,14 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if getattr(args, "gui", False):
-        from starvell_launcher_gui import main as gui_main
+        from cardinal.launcher.gui import main as gui_main
+
         gui_argv = ["--tab", "settings"] if getattr(args, "setup", False) else []
         return gui_main(gui_argv)
     if args.cmd is None:
         args.once = False
         args.interval = None
-        args.plugins = "plugins"
+        args.plugins = PLUGINS_DIR
         args.verbose = False
         args.func = cmd_poll
     return args.func(args)
@@ -733,6 +786,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     except Exception as _exc:
         import traceback
+
         print(f"\n[ОШИБКА] Непредвиденный сбой Starvell Cardinal: {_exc}", file=sys.stderr)
         traceback.print_exc()
         raise SystemExit(1)

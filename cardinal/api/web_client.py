@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 import requests
 from requests.adapters import HTTPAdapter
 
-from starvell_errors import StarvellErrorCode, TranslatedStarvellError, translate_starvell_error
+from cardinal.core.errors import StarvellErrorCode, TranslatedStarvellError, translate_starvell_error
 
 BASE_URL = "https://starvell.com"
 API_URL = "https://starvell.com/api"

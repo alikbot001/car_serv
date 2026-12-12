@@ -1,0 +1,842 @@
+"""Минималистичная Telegram-панель управления Starvell Cardinal v3.1.0.
+
+Оркестратор StarvellTGControl (alias StarvellTelegramUI) объединяет 6 изолированных
+экранных миксинов, центральный отказоустойчивый диспетчер callback-запросов,
+FSM-состояния с TTL, push-уведомления и фоновые задачи.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+from cardinal.core import updater as starvell_updater
+from cardinal.core.compat import DummyBot
+from cardinal.core.errors import format_user_error
+from cardinal.core.paths import (
+    ENV_PATH,
+    PLUGINS_DIR,
+    PLUGINS_DISABLED_DIR,
+    PROJECT_ROOT,
+)
+from cardinal.tg_ui import kit as starvell_ui_kit
+from cardinal.tg_ui.kit import (
+    STARVELL_VERSION,
+    _BL_PER_PAGE,
+    _BUMP_INTERVAL_PRESETS,
+    _CHATS_PER_PAGE,
+    _FALLBACK_CACHE_LOCK,
+    _FSM_TTL_SEC,
+    _OFFERS_PER_PAGE,
+    _PLUGIN_FILENAME_RE,
+    _PLUGIN_MAX_BYTES,
+    _PLUGINS_PER_PAGE,
+    _RULES_PER_PAGE,
+    _SECRET_INLINE_RE,
+    _TOGGLE_KEY_MAP,
+    _TTLStateStore,
+    _UUID_LIKE_RE,
+    ProgressAnimator,
+    _btn,
+    _esc,
+    _fmt_price_rub,
+    _redact_secrets,
+    _safe_float,
+    _safe_int,
+    _sanitize_pycompile_error,
+    _short_cb_key,
+    _trim_text,
+    _truncate_html,
+    _url_btn,
+    edit_progress_status,
+    make_button,
+    period_cutoffs,
+    render_dashboard_card,
+    safe_edit_text,
+    send_or_edit_card,
+    strip_markup_styles,
+    truncate_tg_html,
+)
+from cardinal.tg_ui.screens_auto import AutoScreensMixin
+from cardinal.tg_ui.screens_lots import LotsScreensMixin
+from cardinal.tg_ui.screens_main import MainScreensMixin, _collect_system_metrics
+from cardinal.tg_ui.screens_orders import OrdersScreensMixin
+from cardinal.tg_ui.screens_plugins import PluginsScreensMixin
+from cardinal.tg_ui.screens_settings import SettingsScreensMixin
+
+log = logging.getLogger("starvell.tg_ui")
+
+__all__ = [
+    "STARVELL_VERSION",
+    "StarvellTGControl",
+    "StarvellTelegramUI",
+    "_TTLStateStore",
+    "_btn",
+    "_collect_system_metrics",
+    "_esc",
+    "_fmt_price_rub",
+    "_redact_secrets",
+    "_safe_float",
+    "_safe_int",
+    "_sanitize_pycompile_error",
+    "_short_cb_key",
+    "_trim_text",
+    "_truncate_html",
+    "_url_btn",
+]
+
+
+class StarvellTGControl(
+    MainScreensMixin,
+    LotsScreensMixin,
+    OrdersScreensMixin,
+    AutoScreensMixin,
+    PluginsScreensMixin,
+    SettingsScreensMixin,
+):
+    """Центральный контроллер Telegram UI Starvell Cardinal."""
+
+    def __init__(self, cardinal: Any):
+        self.cardinal = cardinal
+        self.store = cardinal.store
+        self.tg = cardinal.telegram
+        self.bot = cardinal.telegram.bot
+        self.admin_ids = set(self.tg.authorized_users.keys())
+        self.root = PROJECT_ROOT
+        self.env_path = ENV_PATH
+        self.plugins_dir = PLUGINS_DIR
+        self.disabled_dir = PLUGINS_DISABLED_DIR
+        self.plugins_dir.mkdir(exist_ok=True)
+        self.disabled_dir.mkdir(exist_ok=True)
+        self._awaiting_state: _TTLStateStore = _TTLStateStore(default_ttl=_FSM_TTL_SEC)
+        self._cache_lock = threading.RLock()
+        self._offers_cache: list[dict[str, Any]] = []
+        self._offers_page: int = 0
+        self._offer_key_map: dict[str, str] = {}
+        self._chats_cache: list[dict[str, Any]] = []
+        self._chats_page: int = 0
+        self._plugins_cache: list[tuple[str, bool]] = []
+        self._plugins_page: int = 0
+        self._plugin_key_map: dict[str, str] = {}
+        self._rules_page: int = 0
+        self._bl_cache: list[dict[str, Any]] = []
+        self._bl_page: int = 0
+        self._bl_key_map: dict[str, dict[str, Any]] = {}
+        self._bg_lock = threading.Lock()
+        self._bg_stop = threading.Event()
+        self._bg_started = False
+        self._update_lock = threading.Lock()
+        self._update_inflight = False
+        self._next_bump_attempt_ts: float = 0.0
+        self._bump_fail_count: int = 0
+        self._init_defaults()
+
+    def _is_headless(self) -> bool:
+        return (not self.tg.enabled) or isinstance(self.bot, DummyBot)
+
+    def _init_defaults(self) -> None:
+        defaults = {
+            "eternal_online": "1",
+            "auto_bump": "0",
+            "auto_bump_interval_min": "240",
+            "auto_reply": "0",
+            "auto_reply_text": "Привет! Спасибо за сообщение, скоро отвечу.",
+            "auto_restore": "0",
+            "auto_disable": "0",
+            "auto_review_reply": "0",
+            "auto_responder": "1",
+            "notify_messages": "1",
+            "notify_orders": "1",
+            "notify_reviews": "1",
+            "notify_errors": "1",
+            "last_bump_ts": "0",
+            "last_online_ts": "0",
+        }
+        for k, v in defaults.items():
+            if not self.store.has(k):
+                self.store.set(k, v)
+
+    def _get_admin_ids(self) -> set[int]:
+        auth = getattr(self.tg, "authorized_users", None)
+        if isinstance(auth, dict) and auth:
+            return set(auth.keys())
+        return set(self.admin_ids)
+
+    def _is_admin(self, obj: Any) -> bool:
+        user = getattr(obj, "from_user", None)
+        admins = self._get_admin_ids()
+        return bool(admins) and user is not None and user.id in admins
+
+    @staticmethod
+    def _extract_user_id(obj: Any, fallback_chat_id: int) -> int:
+        user = getattr(obj, "from_user", None)
+        uid = getattr(user, "id", None)
+        return int(uid) if uid is not None else int(fallback_chat_id)
+
+    def _get_state(self, chat_id: int, user_id: int | None = None) -> str | None:
+        return self._awaiting_state.get_state(chat_id, user_id)
+
+    def _set_state(self, chat_id: int, state: str, user_id: int | None = None, ttl: float | None = None) -> None:
+        self._awaiting_state.set_state(chat_id, user_id, state, ttl=ttl)
+
+    def _clear_state(self, chat_id: int, user_id: int | None = None) -> bool:
+        return self._awaiting_state.clear_state(chat_id, user_id)
+
+    def _flag(self, key: str) -> bool:
+        return self.store.get(key) == "1"
+
+    def _toggle(self, key: str) -> bool:
+        nv = "0" if self._flag(key) else "1"
+        self.store.set(key, nv)
+        return nv == "1"
+
+    def _get_balance_cached(self, ttl: float = 60.0, force: bool = False) -> dict[str, Any]:
+        fn = getattr(self.cardinal, "get_balance_cached", None)
+        if callable(fn):
+            return fn(ttl=ttl, force=force) or {}
+        return self.cardinal.api.balance() or {}
+
+    def _balance_cache_age(self) -> float:
+        fn = getattr(self.cardinal, "balance_cache_age", None)
+        if callable(fn):
+            try:
+                return max(0.0, float(fn()))
+            except Exception:
+                return 0.0
+        return 0.0
+
+    def _get_exchange_rate_cached(
+        self, kind: str = "usdt-rub-payout", ttl: float = 300.0, force: bool = False
+    ) -> dict[str, Any]:
+        fn = getattr(self.cardinal, "get_exchange_rate_cached", None)
+        if callable(fn):
+            return fn(kind=kind, ttl=ttl, force=force) or {}
+        return self.cardinal.api.exchange_rate(kind) or {}
+
+    def _sync_offers_from_web(self, ttl: float = 45.0, force: bool = False) -> list[dict[str, Any]]:
+        try:
+            return self.cardinal.account.sync_from_web(ttl=ttl, force=force) or []
+        except TypeError:
+            return self.cardinal.account.sync_from_web() or []
+
+    def _scan_chats(self, limit: int = 50, ttl: float = 15.0) -> list[dict[str, Any]]:
+        try:
+            res = self.cardinal.scan_chats(limit=limit, ttl=ttl)
+        except TypeError:
+            res = self.cardinal.scan_chats(ttl=ttl)
+        if isinstance(res, dict):
+            for key in ("data", "chats", "items"):
+                if isinstance(res.get(key), list):
+                    return res[key]
+            return []
+        return res if isinstance(res, list) else []
+
+    def _my_public_id(self) -> str:
+        val = getattr(self.cardinal, "my_public_id", None)
+        if val:
+            return str(val)
+        acc = getattr(self.cardinal, "account", None)
+        if acc is not None and getattr(acc, "id", None):
+            return str(acc.id)
+        return ""
+
+    def _chat_peer_info(self, chat_obj: dict[str, Any] | None = None, chat_id: str = "") -> tuple[str, str]:
+        """Возвращает (peer_public_id, peer_username) для чата."""
+        my_id = self._my_public_id()
+        if isinstance(chat_obj, dict):
+            for p in chat_obj.get("participants") or []:
+                pid = str(p.get("publicId") or "")
+                if pid and pid != my_id:
+                    return pid, str(p.get("username") or "")
+            if chat_obj.get("peer_public_id") or chat_obj.get("peer_username"):
+                return str(chat_obj.get("peer_public_id") or ""), str(chat_obj.get("peer_username") or "")
+        if chat_id and hasattr(self.store, "chat_info"):
+            info = self.store.chat_info(chat_id)
+            if isinstance(info, dict):
+                return (
+                    str(info.get("peer_public_id") or info.get("buyer_id") or ""),
+                    str(info.get("peer_username") or info.get("username") or ""),
+                )
+        return "", ""
+
+    def _review_tpl(self, stars: int) -> str:
+        return (self.store.get(f"review_tpl_{stars}") or self.store.get(f"review_reply_{stars}") or "").strip()
+
+    def _set_review_tpl(self, stars: int, value: str) -> None:
+        self.store.set(f"review_tpl_{stars}", value)
+        self.store.set(f"review_reply_{stars}", value)
+
+    def _safe_answer(self, call_id: str | None, text: str = "", show_alert: bool = False) -> None:
+        if self._is_headless() or not call_id:
+            return
+        try:
+            self.bot.answer_callback_query(call_id, text[:190] if text else None, show_alert=show_alert)
+        except Exception:
+            pass
+
+    def _safe_delete(self, chat_id: int, message_id: int) -> None:
+        if self._is_headless():
+            return
+        try:
+            self.bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
+
+    def _safe_send(self, chat_id: int, text: str, reply_markup: Any = None) -> Any:
+        if self._is_headless():
+            return None
+        safe_text = _truncate_html(text, 4096)
+        try:
+            return self.bot.send_message(chat_id, safe_text, reply_markup=reply_markup, parse_mode="HTML")
+        except Exception as exc:
+            if reply_markup is not None and starvell_ui_kit._is_style_rejection(str(exc).lower()):
+                return self.bot.send_message(
+                    chat_id,
+                    safe_text,
+                    reply_markup=strip_markup_styles(reply_markup),
+                    parse_mode="HTML",
+                )
+            raise
+
+    def _safe_reply(self, msg: Any, text: str, reply_markup: Any = None) -> Any:
+        if self._is_headless():
+            return None
+        safe_text = _truncate_html(text, 4096)
+        try:
+            if reply_markup is not None:
+                return self.bot.reply_to(msg, safe_text, reply_markup=reply_markup, parse_mode="HTML")
+            return self.bot.reply_to(msg, safe_text, parse_mode="HTML")
+        except Exception as exc:
+            if reply_markup is not None and starvell_ui_kit._is_style_rejection(str(exc).lower()):
+                return self.bot.reply_to(
+                    msg,
+                    safe_text,
+                    reply_markup=strip_markup_styles(reply_markup),
+                    parse_mode="HTML",
+                )
+            raise
+
+    def _safe_edit(
+        self,
+        text: str,
+        chat_id: int,
+        message_id: int,
+        reply_markup: Any = None,
+        call_id: str | None = None,
+        msg: Any = None,
+    ) -> None:
+        if self._is_headless():
+            return
+        safe_text = _truncate_html(text, 4096)
+        safe_edit_text(
+            self.bot,
+            chat_id,
+            safe_text,
+            reply_markup=reply_markup,
+            msg=msg,
+            msg_id=message_id,
+            call_id=call_id,
+        )
+
+    def _cancel_kb(self, target_screen: str) -> Any:
+        from telebot.types import InlineKeyboardMarkup
+
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(_btn("❌ Отмена", f"sc:cancel:{target_screen}", style="danger"))
+        return kb
+
+    def _guard_message_handler(
+        self,
+        name: str,
+        msg: Any,
+        fn: Callable[[], None],
+        *,
+        clear_state_on_error: bool = False,
+    ) -> None:
+        """Изолирует исключения в командах и FSM-хендлерах, не давая им остановить polling."""
+        try:
+            fn()
+        except Exception as exc:
+            log.exception(
+                "UI message handler failed [handler=%s]: %s",
+                name,
+                _redact_secrets(str(exc)),
+            )
+            if clear_state_on_error:
+                try:
+                    cid = getattr(getattr(msg, "chat", None), "id", None)
+                    if cid is not None:
+                        uid = self._extract_user_id(msg, cid)
+                        self._clear_state(cid, uid)
+                except Exception:
+                    pass
+            try:
+                self._safe_reply(msg, f"⚠️ {_esc(format_user_error(exc))}")
+            except Exception:
+                pass
+
+    # ---------------------------------------------------- push-уведомления
+    def _order_alert_text_and_kb(
+        self, osid: int, meta: dict[str, Any], status_note: str = ""
+    ) -> tuple[str, Any]:
+        from telebot.types import InlineKeyboardMarkup
+
+        order_id = str(meta.get("order_id") or "")
+        display_id = str(meta.get("display_id") or order_id)
+        buyer_id = str(meta.get("buyer_id") or "")
+        buyer_username = str(meta.get("buyer_username") or "Покупатель")
+        chat_id = str(meta.get("chat_id") or "")
+        title = str(meta.get("title") or "Заказ")
+        amount = int(meta.get("amount") or 1)
+        price_str = _fmt_price_rub(meta)
+        in_bl = self.store.is_blacklisted(buyer_id=buyer_id, username=buyer_username)
+        bl_badge = " · 🚫 <b>В ЧС</b>" if in_bl else ""
+
+        lines = [
+            f"🛒 <b>Новый заказ #{_esc(display_id)}</b>{bl_badge}",
+            f"👤 Покупатель: <code>{_esc(buyer_username)}</code>",
+            f"📦 Товар: {_esc(title)} (×{amount})",
+            f"💰 Сумма: <b>{price_str}</b>",
+        ]
+        if status_note:
+            lines.append(f"\n{status_note}")
+        text = "\n".join(lines)
+
+        kb = InlineKeyboardMarkup(row_width=2)
+        row1 = []
+        if order_id:
+            row1.append(_url_btn("🌐 Заказ", f"https://starvell.com/orders/{order_id}"))
+        if chat_id:
+            sid = self.store.chat_short_id(chat_id)
+            row1.append(_btn("💬 Чат", f"sc:cr:{sid}", style="primary"))
+        if row1:
+            kb.row(*row1)
+        if not status_note:
+            kb.row(
+                _btn("✅ Подтвердить", f"sc:oc:{osid}", style="success"),
+                _btn("💸 Возврат", f"sc:or:{osid}", style="danger"),
+            )
+            kb.row(_btn("🚫 ЧС", f"sc:bl:o:{osid}", style="danger"))
+        return text, kb
+
+    def notify_new_message(self, message: Any, chat: Any = None) -> None:
+        if self._is_headless() or not self._flag("notify_messages"):
+            return
+        from telebot.types import InlineKeyboardMarkup
+
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        if not chat_id:
+            return
+        sid = self.store.chat_short_id(chat_id)
+        author = str(getattr(message, "author", "") or "Покупатель")
+        author_id = str(getattr(message, "author_id", "") or "")
+        msg_text = str(getattr(message, "text", "") or "").strip()
+        imgs = getattr(message, "images", None) or []
+        if not msg_text and imgs:
+            msg_text = "[изображение]"
+        elif not msg_text:
+            msg_text = "—"
+
+        in_bl = self.store.is_blacklisted(buyer_id=author_id, username=author)
+        bl_badge = " · 🚫 <b>В ЧС</b>" if in_bl else ""
+        text = (
+            f"💬 <b>Новое сообщение</b> · <code>{_esc(author)}</code>{bl_badge}\n\n"
+            f"{_esc(_trim_text(msg_text, 1500, single_line=False))}"
+        )
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            _btn("💬 Ответить", f"sc:cr:{sid}", style="primary"),
+            _btn("📜 История", f"sc:ch:{sid}"),
+        )
+        kb.add(_btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"))
+
+        for uid in list(self._get_admin_ids()):
+            try:
+                sent = self._safe_send(uid, text, reply_markup=kb)
+                msg_id = getattr(sent, "message_id", None)
+                if msg_id is not None:
+                    self.store.save_tg_msg_link(uid, int(msg_id), chat_id)
+            except Exception as exc:
+                log.debug("notify_new_message err: %s", exc)
+
+    def notify_new_order(self, order: Any) -> None:
+        if self._is_headless() or not self._flag("notify_orders"):
+            return
+        order_id = str(getattr(order, "id", "") or "")
+        if not order_id:
+            return
+        buyer_id = str(getattr(order, "buyer_id", "") or "")
+        buyer_username = str(getattr(order, "buyer_username", "") or "")
+        chat_id = str(getattr(order, "chat_id", "") or "")
+        title = str(getattr(order, "title", "") or getattr(order, "description", "") or "")
+        amount = max(1, _safe_int(getattr(order, "amount", 1), 1))
+        price = _safe_float(getattr(order, "price", 0.0), 0.0)
+        display_id = str(getattr(order, "short_id", "") or order_id)
+
+        osid = self.store.order_short_id(
+            order_id,
+            buyer_id=buyer_id,
+            buyer_username=buyer_username,
+            chat_id=chat_id,
+            title=title,
+            amount=amount,
+            price=price,
+            display_id=display_id,
+        )
+        meta = {
+            "order_id": order_id,
+            "buyer_id": buyer_id,
+            "buyer_username": buyer_username,
+            "chat_id": chat_id,
+            "title": title,
+            "amount": amount,
+            "price": price,
+            "display_id": display_id,
+        }
+        text, kb = self._order_alert_text_and_kb(osid, meta)
+        for uid in list(self._get_admin_ids()):
+            try:
+                sent = self._safe_send(uid, text, reply_markup=kb)
+                msg_id = getattr(sent, "message_id", None)
+                if chat_id and msg_id is not None:
+                    self.store.save_tg_msg_link(uid, int(msg_id), chat_id)
+            except Exception as exc:
+                log.debug("notify_new_order err: %s", exc)
+
+    def notify_new_review(
+        self, info: dict[str, Any], auto_replied: bool = False, reply_text: str = ""
+    ) -> None:
+        if self._is_headless() or not self._flag("notify_reviews"):
+            return
+        from telebot.types import InlineKeyboardMarkup
+
+        rating = _safe_int(info.get("rating") or info.get("stars"), 0)
+        stars_str = "⭐" * max(0, min(5, rating)) if rating > 0 else "—"
+        buyer = str(info.get("buyer_username") or info.get("author") or "Покупатель")
+        order_id = str(info.get("order_id") or info.get("orderId") or "")
+        display_id = str(info.get("display_id") or info.get("short_id") or order_id or "—")
+        review_text = str(info.get("text") or info.get("content") or "").strip() or "Без текста"
+
+        if auto_replied:
+            ar_line = f"✅ Автоответ отправлен: <i>{_esc(_trim_text(reply_text, 200))}</i>"
+        else:
+            ar_line = "ℹ️ Автоответ не отправлен"
+
+        text = (
+            f"⭐ <b>Новый отзыв</b> ({stars_str})\n"
+            f"👤 Покупатель: <code>{_esc(buyer)}</code>\n"
+            f"🧾 Заказ: <code>{_esc(display_id)}</code>\n\n"
+            f"{_esc(_trim_text(review_text, 1000, single_line=False))}\n\n"
+            f"{ar_line}"
+        )
+        kb = None
+        if order_id:
+            kb = InlineKeyboardMarkup(row_width=1)
+            kb.add(_url_btn("🌐 Заказ на Starvell", f"https://starvell.com/orders/{order_id}"))
+
+        for uid in list(self._get_admin_ids()):
+            try:
+                self._safe_send(uid, text, reply_markup=kb)
+            except Exception as exc:
+                log.debug("notify_new_review err: %s", exc)
+
+    def notify_error(self, message: str) -> None:
+        if self._is_headless() or not self._flag("notify_errors"):
+            return
+        redacted = _redact_secrets(str(message or ""))
+        if any(
+            tok in redacted
+            for tok in ("Traceback", "Exception", "Error:", "HTTP ", "status=", "401", "403", "429", "502", "503", "504")
+        ):
+            friendly = _redact_secrets(format_user_error(RuntimeError(redacted)))
+        else:
+            friendly = _trim_text(redacted, 600, single_line=False)
+        body = f"⚠️ <b>Ошибка Starvell Cardinal</b>\n\n{_esc(friendly)}"
+        for uid in list(self._get_admin_ids()):
+            try:
+                self._safe_send(uid, body)
+            except Exception as exc:
+                log.debug("notify_error err: %s", exc)
+
+    def _screen_by_name(self, name: str) -> tuple[str, Any]:
+        if name == "offers":
+            return self.offers_text_and_kb(self._offers_page, refresh=False, fetch=False)
+        if name == "chats":
+            return self.chats_text_and_kb(self._chats_page, refresh=False)
+        if name.startswith("ch:"):
+            try:
+                sid = int(name.split(":", 1)[1])
+                return self.chat_view_text_and_kb(sid)
+            except ValueError:
+                return self.chats_text_and_kb(self._chats_page, refresh=False)
+        if name == "sys":
+            return self.sys_text_and_kb(refresh=False)
+        if name == "help":
+            return self.help_text_and_kb()
+        if name == "plugins":
+            return self.plugins_text_and_kb(self._plugins_page)
+        if name.startswith("pv:"):
+            pkey = name.split(":", 1)[1]
+            fname = self._resolve_plugin_key(pkey)
+            if fname:
+                return self.plugin_card_text_and_kb(fname)
+            return self.plugins_text_and_kb(self._plugins_page)
+        if name in ("cfg", "settings"):
+            return self.cfg_text_and_kb()
+        if name == "orders":
+            return self.orders_text_and_kb()
+        if name == "rev":
+            return self.reviews_cfg_text_and_kb()
+        if name == "rules":
+            return self.rules_text_and_kb(self._rules_page)
+        if name == "ntf":
+            return self.ntf_text_and_kb()
+        if name == "bl":
+            return self.blacklist_text_and_kb(self._bl_page)
+        if name == "creds":
+            return self.creds_text_and_kb()
+        if name == "fees":
+            return self.fees_text_and_kb()
+        if name == "tech":
+            return self.tech_text_and_kb()
+        if name in ("diag", "tech:diag"):
+            return self.diag_text_and_kb()
+        return self.main_text_and_kb()
+
+    # ----------------------------------------------------------- регистрация
+    def register(self) -> None:
+        if self._is_headless():
+            return
+        bot = self.bot
+
+        self._register_main_commands(bot)
+
+        cb_handlers = (
+            self._handle_main_cb,
+            self._handle_lots_cb,
+            self._handle_orders_cb,
+            self._handle_plugins_cb,
+            self._handle_settings_cb,
+            self._handle_auto_cb,
+        )
+
+        @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("sc:"))
+        def _cb(call):
+            if not self._is_admin(call):
+                self._safe_answer(call.id, "⛔ Доступ запрещён", show_alert=True)
+                return
+            if getattr(call, "message", None) is None:
+                self._safe_answer(call.id)
+                return
+            data = call.data or ""
+            cid = call.message.chat.id
+            mid = call.message.message_id
+            uid = self._extract_user_id(call, cid)
+
+            if data == "sc:noop":
+                self._safe_answer(call.id)
+                return
+
+            _is_fsm_enter = (
+                data.startswith("sc:cr:")
+                or data.startswith("sc:rev:e:")
+                or data in ("sc:padd", "sc:edit:ar", "sc:rule:add", "sc:bl:add", "sc:set:api", "sc:set:cookies")
+            )
+            if not _is_fsm_enter:
+                self._clear_state(cid, uid)
+
+            for handler in cb_handlers:
+                try:
+                    if handler(call, data, cid, mid, uid):
+                        return
+                except Exception as exc:
+                    log.exception(
+                        "UI callback failed [screen=%s data=%s]: %s",
+                        handler.__name__,
+                        data,
+                        _redact_secrets(str(exc)),
+                    )
+                    self._safe_answer(call.id, f"⚠️ {format_user_error(exc)}"[:190], show_alert=True)
+                    return
+
+            self._safe_answer(call.id)
+
+        def _msg_state(m: Any) -> str:
+            return self._get_state(m.chat.id, self._extract_user_id(m, m.chat.id)) or ""
+
+        self._register_plugins_fsm(bot, _msg_state)
+        self._register_auto_fsm(bot, _msg_state)
+        self._register_orders_fsm(bot, _msg_state)
+        self._register_settings_fsm(bot, _msg_state)
+
+        @bot.message_handler(
+            content_types=["text"],
+            func=lambda m: getattr(m, "reply_to_message", None) is not None
+            and not _msg_state(m)
+            and not (m.text or "").startswith("/"),
+        )
+        def _on_native_reply(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                replied = getattr(msg, "reply_to_message", None)
+                replied_id = getattr(replied, "message_id", None)
+                if replied_id is None:
+                    return
+                sv_chat_id = self.store.get_tg_msg_chat(msg.chat.id, int(replied_id))
+                if not sv_chat_id:
+                    return
+                body = (msg.text or "").strip()
+                if not body:
+                    return
+                from telebot.types import InlineKeyboardMarkup
+
+                try:
+                    self.cardinal.api.send_message(sv_chat_id, body)
+                    sid = self.store.chat_short_id(sv_chat_id)
+                    kb = InlineKeyboardMarkup(row_width=1)
+                    kb.add(_btn("📜 История", f"sc:ch:{sid}"))
+                    self._safe_reply(msg, "✅ Отправлено в чат Starvell", reply_markup=kb)
+                except Exception as exc:
+                    log.warning("native_reply err: %s", exc)
+                    self._safe_reply(msg, f"❌ {_esc(format_user_error(exc))}")
+
+            self._guard_message_handler("native_reply", msg, _run)
+
+    def _perform_restart(self) -> None:
+        """Аккуратный перезапуск: использует cardinal.request_restart(), код 42 для лаунчера или self-execv."""
+        req_restart = getattr(self.cardinal, "request_restart", None)
+        if callable(req_restart):
+            try:
+                req_restart()
+                return
+            except Exception as exc:
+                log.warning("cardinal.request_restart() failed, falling back to execv: %s", exc)
+        try:
+            self.stop_background_tasks()
+        except Exception:
+            pass
+        stop_poll = getattr(self.tg, "stop_polling", None)
+        if callable(stop_poll):
+            try:
+                stop_poll()
+            except Exception:
+                pass
+        close_store = getattr(self.store, "close", None)
+        if callable(close_store):
+            try:
+                close_store()
+            except Exception:
+                pass
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
+        if os.environ.get("STARVELL_LAUNCHER") == "1":
+            os._exit(42)
+            return
+        cmd = [sys.executable, *sys.argv]
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(cmd, close_fds=True)
+                os._exit(0)
+                return
+            os.execv(sys.executable, cmd)
+        except Exception:
+            os._exit(1)
+
+    def set_bot_commands(self) -> bool:
+        if self._is_headless():
+            return True
+        try:
+            from telebot.types import BotCommand
+
+            cmds = [
+                BotCommand("menu", "Панель управления Starvell Cardinal"),
+                BotCommand("help", "Справка по разделам и плагинам"),
+                BotCommand("cancel", "Отменить текущий ввод"),
+            ]
+            seen = {"menu", "help", "cancel"}
+            for k, v in self.tg.commands.items():
+                c = k.lstrip("/").strip()
+                if c and c not in seen:
+                    seen.add(c)
+                    cmds.append(BotCommand(c, str(v)[:120]))
+            self.bot.set_my_commands(cmds)
+            return True
+        except Exception as exc:
+            err_code = getattr(exc, "error_code", None)
+            err_low = str(exc).lower()
+            if (
+                err_code in (401, 404)
+                or "unauthorized" in err_low
+                or "error code: 401" in err_low
+                or "error code: 404" in err_low
+            ):
+                log.error(
+                    "Недействительный TG_BOT_TOKEN (Telegram API отклонил запрос: %s). "
+                    "Проверьте токен бота от @BotFather в .env.",
+                    exc,
+                )
+                return False
+            log.debug("set_my_commands: %s", exc)
+            return True
+
+    def start_background_tasks(self) -> None:
+        with self._bg_lock:
+            if self._bg_started:
+                return
+            self._bg_stop.clear()
+            self._bg_started = True
+            t = threading.Thread(target=self._bg_loop, name="starvell-tg-bg", daemon=True)
+            t.start()
+
+    def stop_background_tasks(self) -> None:
+        with self._bg_lock:
+            self._bg_stop.set()
+            self._bg_started = False
+
+    def _bg_loop(self) -> None:
+        while not self._bg_stop.is_set():
+            now = int(time.time())
+            try:
+                if self._flag("eternal_online") and getattr(self.cardinal, "web", None):
+                    last_on = _safe_int(self.store.get("last_online_ts"), 0)
+                    if now - last_on >= 75:
+                        try:
+                            resp = self.cardinal.web.http.get("https://starvell.com/account/lots", timeout=15)
+                            if getattr(resp, "status_code", 200) < 400:
+                                self.store.set("last_online_ts", str(now))
+                        except Exception as exc:
+                            log.debug("eternal_online ping: %s", exc)
+            except Exception as exc:
+                log.debug("bg_loop eternal_online err: %s", exc)
+
+            try:
+                if self._flag("auto_bump") and getattr(self.cardinal, "api", None):
+                    interval = max(30, _safe_int(self.store.get("auto_bump_interval_min"), 240)) * 60
+                    last_b = _safe_int(self.store.get("last_bump_ts"), 0)
+                    if now >= self._next_bump_attempt_ts and (now - last_b) >= interval:
+                        prev_ts = last_b
+                        res = self.do_bump()
+                        log.info("auto_bump: %s", res)
+                        new_ts = _safe_int(self.store.get("last_bump_ts"), 0)
+                        if new_ts > prev_ts:
+                            self._bump_fail_count = 0
+                            self._next_bump_attempt_ts = 0.0
+                        else:
+                            self._bump_fail_count += 1
+                            backoff = min(interval, 900 * (2 ** min(self._bump_fail_count - 1, 3)))
+                            self._next_bump_attempt_ts = float(now + backoff)
+            except Exception as exc:
+                log.debug("bg_loop auto_bump err: %s", exc)
+
+            self._bg_stop.wait(15.0)
+
+
+StarvellTelegramUI = StarvellTGControl

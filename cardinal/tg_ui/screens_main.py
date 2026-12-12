@@ -1,0 +1,687 @@
+"""Главный экран, профиль, справка и системные метрики Telegram UI Starvell Cardinal."""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from cardinal.api.seller_api import kopeks_to_rub
+from cardinal.tg_ui import kit as _ui_kit
+from cardinal.tg_ui.kit import (
+    STARVELL_VERSION,
+    _btn,
+    _esc,
+    _fmt_price_rub,
+    _trim_text,
+    _truncate_html,
+    period_cutoffs,
+    render_dashboard_card,
+    safe_edit_text,
+    send_or_edit_card,
+)
+
+log = logging.getLogger("starvell.tg_ui.main")
+
+_CPU_SNAPSHOTS: dict[int, tuple[float, float]] = {}
+
+
+def _collect_system_metrics(cardinal: Any) -> dict[str, Any]:
+    """Собирает системные метрики процесса средствами стандартной библиотеки."""
+    ram_mb = 0.0
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        ram_mb = round(int(parts[1]) / 1024.0, 1)
+                    break
+    except Exception:
+        pass
+    if ram_mb <= 0.0 and sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            proc = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(counters), counters.cb):
+                ram_mb = round(counters.WorkingSetSize / (1024.0 * 1024.0), 1)
+        except Exception:
+            ram_mb = 0.0
+    if ram_mb <= 0.0:
+        try:
+            import resource
+
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+            ram_mb = round(rss / divisor, 1)
+        except Exception:
+            ram_mb = 0.0
+
+    t = os.times()
+    cpu_now = float(t.user + t.system)
+    mono_now = time.monotonic()
+    key = id(cardinal)
+    prev = _CPU_SNAPSHOTS.get(key)
+    if prev is not None:
+        dt = mono_now - prev[1]
+        if dt > 0.01:
+            max_pct = 100.0 * (os.cpu_count() or 1)
+            cpu_pct = max(0.0, min(max_pct, ((cpu_now - prev[0]) / dt) * 100.0))
+        else:
+            cpu_pct = 0.0
+    else:
+        cpu_pct = 0.0
+    if len(_CPU_SNAPSHOTS) > 64 and key not in _CPU_SNAPSHOTS:
+        _CPU_SNAPSHOTS.pop(next(iter(_CPU_SNAPSHOTS)), None)
+    _CPU_SNAPSHOTS[key] = (cpu_now, mono_now)
+    cpu_pct = round(cpu_pct, 1)
+
+    start_mono = getattr(cardinal, "_start_monotonic", None)
+    uptime_sec = max(0, int(mono_now - float(start_mono))) if start_mono is not None else 0
+    days, rem = divmod(uptime_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    uptime_str = f"{days}d {hours}h {mins}m" if days > 0 else f"{hours}h {mins}m"
+
+    poll_ms = round(float(getattr(cardinal, "last_poll_ms", 0.0) or 0.0), 1)
+    return {
+        "ram_mb": ram_mb,
+        "cpu_pct": cpu_pct,
+        "uptime_sec": uptime_sec,
+        "uptime_str": uptime_str,
+        "threads": threading.active_count(),
+        "poll_ms": poll_ms,
+    }
+
+
+class MainScreensMixin:
+    """Миксин главного меню, профиля аккаунта, справки и навигации отмены."""
+
+    def main_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
+        from telebot.types import InlineKeyboardMarkup
+
+        eo = "🟢" if self._flag("eternal_online") else "⚪"
+        ab = "🟢" if self._flag("auto_bump") else "⚪"
+        ar = "🟢" if self._flag("auto_reply") else "⚪"
+        arev = "🟢" if self._flag("auto_review_reply") else "⚪"
+        api_ok = "🟢" if getattr(self.cardinal, "api", None) else "🔴"
+        web_ok = "🟢" if getattr(self.cardinal, "web", None) else "🔴"
+        active_cnt = len([p for p in self.plugins_dir.glob("*.py") if not p.name.startswith("_")])
+        disabled_cnt = len([p for p in self.disabled_dir.glob("*.py") if not p.name.startswith("_")])
+        total_cnt = active_cnt + disabled_cnt
+
+        try:
+            bal = self._get_balance_cached(ttl=60.0, force=refresh)
+            age = int(self._balance_cache_age())
+            age_part = f" · {age}с" if age > 0 else ""
+            bal_str = (
+                f"{kopeks_to_rub(bal.get('rubBalance'))} ₽ "
+                f"(холд {kopeks_to_rub(bal.get('heldRubBalance'))} ₽){age_part}"
+            )
+        except Exception:
+            bal_str = "—"
+
+        text = (
+            f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b> · <code>{_esc(self.cardinal.username)}</code>\n"
+            f"💰 Баланс: <b>{_esc(bal_str)}</b>\n"
+            f"🔌 Подключение: {api_ok} · Сайт: {web_ok} · Плагины: {active_cnt}/{total_cnt}\n"
+            f"{eo} Онлайн · {ab} Поднятие · {ar} Приветствие · {arev} Отзывы"
+        )
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            _btn("📦 Лоты", "sc:offers", style="primary"),
+            _btn("💬 Чаты", "sc:chats", style="primary"),
+        )
+        kb.add(
+            _btn("🧩 Плагины", "sc:plugins"),
+            _btn("⚙️ Настройки", "sc:cfg"),
+        )
+        kb.add(
+            _btn("📊 Профиль", "sc:sys"),
+            _btn("🔄 Обновить", "sc:main:r", style="success"),
+        )
+        kb.row(_btn("❓ Справка", "sc:help"))
+        return text, kb
+
+    def main_card_and_kb(self, refresh: bool = False) -> tuple[bytes | None, str, Any, str]:
+        fallback_text, kb = self.main_text_and_kb(refresh=refresh)
+
+        has_api = bool(getattr(self.cardinal, "api", None))
+        has_web = bool(getattr(self.cardinal, "web", None))
+        if has_api and has_web:
+            badge_text, badge_color = "В СЕТИ", "#22C55E"
+        elif has_api:
+            badge_text, badge_color = "ТОЛЬКО API", "#F59E0B"
+        else:
+            badge_text, badge_color = "НЕ В СЕТИ", "#EF4444"
+
+        today_orders = 0
+        week_orders = 0
+        today_rev = 0.0
+        week_rev = 0.0
+        if hasattr(self.store, "order_period_stats"):
+            try:
+                today_ts, week_ts = period_cutoffs()
+                st = self.store.order_period_stats(today_ts, week_ts) or {}
+                today_orders = int(st.get("today_orders", 0) or 0)
+                week_orders = int(st.get("week_orders", 0) or 0)
+                today_rev = float(st.get("today_rev_rub", 0.0) or 0.0)
+                week_rev = float(st.get("week_rev_rub", 0.0) or 0.0)
+            except Exception as exc:
+                log.debug("order_period_stats err: %s", exc)
+
+        if self._offers_cache:
+            total_lots = len(self._offers_cache)
+            active_lots = sum(1 for o in self._offers_cache if o.get("isActive"))
+        else:
+            try:
+                mirror_offers = self.store.offers() if hasattr(self.store, "offers") else []
+            except Exception:
+                mirror_offers = []
+            total_lots = len(mirror_offers)
+            active_lots = sum(1 for o in mirror_offers if o.get("is_active"))
+
+        chats_cnt = len(self._chats_cache)
+        unread_cnt = sum(
+            int(c.get("unreadMessageCount") or c.get("unread") or 0)
+            for c in self._chats_cache
+            if isinstance(c, dict)
+        )
+
+        try:
+            bal = self._get_balance_cached(ttl=60.0, force=False)
+            bal_str = (
+                f"{kopeks_to_rub(bal.get('rubBalance'))} ₽ "
+                f"(холд {kopeks_to_rub(bal.get('heldRubBalance'))} ₽)"
+            )
+        except Exception:
+            bal_str = "—"
+
+        active_plg = len([p for p in self.plugins_dir.glob("*.py") if not p.name.startswith("_")])
+        disabled_plg = len([p for p in self.disabled_dir.glob("*.py") if not p.name.startswith("_")])
+        total_plg = active_plg + disabled_plg
+        mod_parts = []
+        if self._flag("eternal_online"):
+            mod_parts.append("Онлайн")
+        if self._flag("auto_bump"):
+            mod_parts.append("Поднятие")
+        if self._flag("auto_reply"):
+            mod_parts.append("Приветствие")
+        if self._flag("auto_review_reply"):
+            mod_parts.append("Отзывы")
+        mod_parts.append(f"Плагины {active_plg}/{total_plg}")
+        modules_str = " · ".join(mod_parts)
+
+        png_bytes = render_dashboard_card(
+            title=f"Starvell Cardinal v{STARVELL_VERSION}",
+            badge_text=badge_text,
+            badge_color=badge_color,
+            table_title="Обзор продаж",
+            table_headers=("Сегодня", "7 дней"),
+            table_rows=(
+                ("Заказы", str(today_orders), str(week_orders)),
+                ("Выручка", _fmt_price_rub(today_rev), _fmt_price_rub(week_rev), "#22C55E"),
+                ("Активные лоты", str(active_lots), f"из {total_lots}"),
+                ("Чаты", str(chats_cnt), f"{unread_cnt} нов."),
+            ),
+            kv_title="Аккаунт Starvell",
+            kv_rows=(
+                ("Профиль", str(getattr(self.cardinal, "username", "") or "—")),
+                ("Баланс", bal_str, "#22C55E"),
+                ("Модули", modules_str),
+            ),
+            footer_text=f"Starvell Cardinal v{STARVELL_VERSION} · {time.strftime('%H:%M:%S')}",
+            bg_theme="cardinal",
+        )
+        caption_html = f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b> · <code>{_esc(self.cardinal.username)}</code>"
+        return png_bytes, caption_html, kb, fallback_text
+
+    def _send_main_card(
+        self,
+        chat_id: int,
+        *,
+        refresh: bool = False,
+        msg: Any = None,
+        msg_id: int | None = None,
+        call_id: str | None = None,
+    ) -> None:
+        if self._is_headless():
+            return
+        png_bytes, caption_html, kb, fallback_text = self.main_card_and_kb(refresh=refresh)
+        send_or_edit_card(
+            self.bot,
+            chat_id,
+            png_bytes,
+            _truncate_html(caption_html, 1024),
+            reply_markup=kb,
+            msg=msg,
+            msg_id=msg_id,
+            call_id=call_id,
+            fallback_html=_truncate_html(fallback_text, 4096),
+        )
+
+    def _send_section_card(
+        self,
+        chat_id: int,
+        text: str,
+        kb: Any,
+        *,
+        bg_theme: str,
+        title: str,
+        badge_text: str = "",
+        brand: str = "STARVELL CARDINAL",
+        msg: Any = None,
+        msg_id: int | None = None,
+        call_id: str | None = None,
+    ) -> None:
+        if self._is_headless():
+            return
+        png_bytes: bytes | None = None
+        render_fn = getattr(_ui_kit, "render_section_banner", None)
+        if callable(render_fn):
+            try:
+                png_bytes = render_fn(
+                    bg_theme=bg_theme,
+                    brand=brand,
+                    title=title,
+                    badge_text=badge_text,
+                )
+            except Exception as exc:
+                log.debug("render_section_banner(%s) err: %s", bg_theme, exc)
+                png_bytes = None
+
+        if png_bytes is None:
+            safe_edit_text(
+                self.bot,
+                chat_id,
+                _truncate_html(text, 4096),
+                reply_markup=kb,
+                msg=msg,
+                msg_id=msg_id,
+                call_id=call_id,
+            )
+            return
+
+        send_or_edit_card(
+            self.bot,
+            chat_id,
+            png_bytes,
+            text,
+            reply_markup=kb,
+            msg=msg,
+            msg_id=msg_id,
+            call_id=call_id,
+            fallback_html=_truncate_html(text, 4096),
+        )
+
+    def sys_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
+        from telebot.types import InlineKeyboardMarkup
+
+        try:
+            bal = self._get_balance_cached(ttl=60.0, force=refresh)
+            rub = kopeks_to_rub(bal.get("rubBalance"))
+            held = kopeks_to_rub(bal.get("heldRubBalance"))
+            withdrawable = kopeks_to_rub(bal.get("withdrawableRubBalance"))
+            bal_block = (
+                f"💰 Баланс: <b>{rub} ₽</b>\n"
+                f"🔒 Холд: <b>{held} ₽</b> · 💸 К выводу: <b>{withdrawable} ₽</b>"
+            )
+        except Exception:
+            bal_block = "💰 Баланс: <b>—</b>"
+
+        try:
+            ex = self._get_exchange_rate_cached(kind="usdt-rub-payout", ttl=300.0, force=refresh)
+            rate = (
+                ex.get("rate")
+                or ex.get("value")
+                or ex.get("price")
+                or ex.get("buyRate")
+                or ex.get("sellRate")
+                or ex.get("usdtRub")
+            )
+            rate_str = f"{rate} ₽" if rate is not None else "—"
+        except Exception:
+            rate_str = "—"
+
+        text = (
+            f"📊 <b>Профиль · Starvell Cardinal</b>\n\n"
+            f"👤 Аккаунт: <code>{_esc(self.cardinal.username)}</code>\n"
+            f"{bal_block}\n"
+            f"💱 USDT/RUB: <b>{_esc(rate_str)}</b>"
+        )
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            _btn("🛒 Заказы", "sc:orders", style="primary"),
+            _btn("🔄 Обновить", "sc:sys:r"),
+        )
+        kb.add(_btn("⬅️ Назад", "sc:main"))
+        return text, kb
+
+    def help_text_and_kb(self) -> tuple[str, Any]:
+        from telebot.types import InlineKeyboardMarkup
+
+        lines = [
+            f"❓ <b>Справка · Starvell Cardinal v{_esc(STARVELL_VERSION)}</b>",
+            "",
+            "<b>Основные разделы панели:</b>",
+            "• <b>📦 Лоты</b> — просмотр ваших объявлений на Starvell, быстрое включение/отключение и поднятие в поиске.",
+            "• <b>🛒 Заказы и 💬 Чаты</b> — статистика продаж, переписка с покупателями, подтверждение выдачи, возвраты и ответы прямо на уведомления.",
+            "• <b>🤖 Автоматизация</b> — постоянный онлайн, автоматическое поднятие лотов по расписанию, приветствие, автоответчик по фразам, ответы на отзывы, автовосстановление и автоотключение лотов.",
+            "• <b>🧩 Плагины</b> — загрузка новых <code>.py</code>-плагинов через чат, просмотр описания и команд, включение, отключение и безопасное удаление.",
+            "• <b>⚙️ Настройки</b> — переключение всех модулей, уведомлений, чёрного списка покупателей и технический раздел (ключи доступа, куки сайта, комиссии, диагностика, перезапуск).",
+            "",
+            "<b>Подключённые плагины:</b>",
+        ]
+
+        plugin_entries: list[str] = []
+        accounted_cmds: set[str] = {"start", "menu", "help", "cancel", "plugins"}
+
+        host = getattr(self.cardinal, "host", None)
+        loaded_plugins = list(getattr(host, "plugins", []) or []) if host is not None else []
+        for mod in loaded_plugins:
+            mod_file = getattr(mod, "__file__", "") or ""
+            fname = Path(mod_file).name if mod_file else ""
+            plg_name = _trim_text(getattr(mod, "NAME", None) or (Path(fname).stem if fname else "Плагин"), 48)
+            plg_uuid = str(getattr(mod, "UUID", "") or "")
+            cmds = self._extract_plugin_commands(module=mod, plugin_uuid=plg_uuid)
+            for c, _ in cmds:
+                accounted_cmds.add(c)
+            main_cmd = next((c for c, _ in cmds if "help" not in c.lower()), None)
+            help_cmd = next((c for c, _ in cmds if "help" in c.lower()), None)
+            if main_cmd and help_cmd:
+                plugin_entries.append(
+                    f"• <b>{_esc(plg_name)}</b> — <code>/{_esc(main_cmd)}</code> (справка: <code>/{_esc(help_cmd)}</code>)"
+                )
+            elif main_cmd:
+                plugin_entries.append(f"• <b>{_esc(plg_name)}</b> — <code>/{_esc(main_cmd)}</code>")
+            elif help_cmd:
+                plugin_entries.append(f"• <b>{_esc(plg_name)}</b> — справка: <code>/{_esc(help_cmd)}</code>")
+            else:
+                plugin_entries.append(f"• <b>{_esc(plg_name)}</b> — активен")
+
+        tg_cmds = getattr(self.tg, "commands", None) or {}
+        for raw_c, desc in tg_cmds.items():
+            c = str(raw_c or "").lstrip("/").strip()
+            if c and c not in accounted_cmds:
+                accounted_cmds.add(c)
+                desc_part = f" — {_esc(_trim_text(desc, 60))}" if desc else ""
+                plugin_entries.append(f"• <code>/{_esc(c)}</code>{desc_part}")
+
+        if plugin_entries:
+            lines.extend(plugin_entries)
+        else:
+            lines.append("Активных плагинов пока нет. Установить их можно в разделе «🧩 Плагины».")
+
+        lines.append("")
+        lines.append(
+            "<b>Команды:</b> <code>/menu</code> — меню · <code>/help</code> — справка · <code>/cancel</code> — отменить ввод"
+        )
+
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(_btn("⬅️ Назад", "sc:main"))
+        return "\n".join(lines), kb
+
+    def _register_main_commands(self, bot: Any) -> None:
+        @bot.message_handler(commands=["start", "menu"])
+        def _cmd_menu(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                self._clear_state(msg.chat.id, uid)
+                self._send_main_card(msg.chat.id, refresh=False)
+
+            self._guard_message_handler("cmd_menu", msg, _run)
+
+        @bot.message_handler(commands=["help"])
+        def _cmd_help(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                self._clear_state(msg.chat.id, uid)
+                text, kb = self.help_text_and_kb()
+                self._safe_send(msg.chat.id, text, reply_markup=kb)
+
+            self._guard_message_handler("cmd_help", msg, _run)
+
+        @bot.message_handler(commands=["plugins"])
+        def _cmd_plugins(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                self._clear_state(msg.chat.id, uid)
+                text, kb = self.plugins_text_and_kb(page=0)
+                self._safe_send(msg.chat.id, text, reply_markup=kb)
+
+            self._guard_message_handler("cmd_plugins", msg, _run)
+
+        @bot.message_handler(commands=["cancel"])
+        def _cmd_cancel(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                had_core = self._clear_state(msg.chat.id, uid)
+                had_plugin = False
+                tg = getattr(self.cardinal, "telegram", None)
+                if tg is not None:
+                    try:
+                        if hasattr(tg, "get_state") and tg.get_state(msg.chat.id, uid):
+                            had_plugin = True
+                            tg.clear_state(msg.chat.id, uid)
+                    except Exception:
+                        pass
+                if had_core or had_plugin:
+                    from telebot.types import InlineKeyboardMarkup
+
+                    kb = InlineKeyboardMarkup(row_width=1)
+                    kb.add(_btn("⬅️ В меню", "sc:main", style="primary"))
+                    self._safe_reply(msg, "✅ Ввод отменён.", reply_markup=kb)
+                else:
+                    self._safe_reply(msg, "Нет активного ввода.")
+
+            self._guard_message_handler("cmd_cancel", msg, _run)
+
+    def _handle_main_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
+        if data == "sc:main":
+            self._send_main_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
+            return True
+
+        if data == "sc:main:r":
+            self._send_main_card(cid, refresh=True, msg=call.message, msg_id=mid, call_id=call.id)
+            return True
+
+        if data == "sc:help":
+            text, kb = self.help_text_and_kb()
+            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+            return True
+
+        if data == "sc:sys":
+            text, kb = self.sys_text_and_kb(refresh=False)
+            self._send_section_card(
+                cid,
+                text,
+                kb,
+                bg_theme="accounts",
+                title="Профиль",
+                badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
+                msg=call.message,
+                msg_id=mid,
+                call_id=call.id,
+            )
+            return True
+
+        if data == "sc:sys:r":
+            text, kb = self.sys_text_and_kb(refresh=True)
+            self._send_section_card(
+                cid,
+                text,
+                kb,
+                bg_theme="accounts",
+                title="Профиль",
+                badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
+                msg=call.message,
+                msg_id=mid,
+                call_id=call.id,
+            )
+            return True
+
+        if data.startswith("sc:cancel:"):
+            target = data.split(":", 2)[2]
+            self._awaiting_state.pop(cid, None)
+            if target == "main":
+                self._send_main_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
+                return True
+            text, kb = self._screen_by_name(target)
+            if target == "offers":
+                total = len(self._offers_cache)
+                active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="reseller",
+                    title="Лоты",
+                    badge_text=f"{active_cnt} активных из {total}",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target == "chats":
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="chats",
+                    title="Чаты",
+                    badge_text=f"{len(self._chats_cache)} диалогов",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target == "plugins":
+                active_plg = sum(1 for _, is_act in self._plugins_cache if is_act)
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="plugins",
+                    title="Плагины",
+                    badge_text=f"{active_plg} подключено",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target == "sys":
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="accounts",
+                    title="Профиль",
+                    badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target == "orders":
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="orders",
+                    title="Заказы",
+                    badge_text="",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target == "fees":
+                recs = self.cardinal.commissions.list_all() if getattr(self.cardinal, "commissions", None) else []
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="stats",
+                    title="Комиссии",
+                    badge_text=f"{len(recs)} категорий",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target in ("cfg", "settings"):
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="settings",
+                    title="Настройки",
+                    badge_text=f"v{STARVELL_VERSION}",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target == "tech":
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="settings",
+                    title="Тех. раздел",
+                    badge_text="ТЕХ",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            if target in ("diag", "tech:diag"):
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="settings",
+                    title="Диагностика",
+                    badge_text="СИСТЕМА",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+            return True
+
+        return False
