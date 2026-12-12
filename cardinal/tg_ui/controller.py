@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -133,6 +134,7 @@ class StarvellTGControl(
         self._update_inflight = False
         self._next_bump_attempt_ts: float = 0.0
         self._bump_fail_count: int = 0
+        self._registered_bot_id: int | None = None
         self._init_defaults()
 
     def _is_headless(self) -> bool:
@@ -632,6 +634,10 @@ class StarvellTGControl(
         if self._is_headless():
             return
         bot = self.bot
+        bot_id = id(bot)
+        if getattr(self, "_registered_bot_id", None) == bot_id:
+            return
+        self._registered_bot_id = bot_id
 
         self._register_main_commands(bot)
 
@@ -782,11 +788,18 @@ class StarvellTGControl(
                 BotCommand("cancel", "Отменить текущий ввод"),
             ]
             seen = {"menu", "help", "cancel"}
-            for k, v in self.tg.commands.items():
-                c = k.lstrip("/").strip()
-                if c and c not in seen:
-                    seen.add(c)
-                    cmds.append(BotCommand(c, str(v)[:120]))
+            hidden = {
+                str(h or "").lstrip("/").strip().lower()
+                for h in (getattr(self.tg, "hidden_commands", None) or ())
+            }
+            for k, v in (getattr(self.tg, "commands", None) or {}).items():
+                c = str(k or "").lstrip("/").strip().lower()
+                if not c or not re.fullmatch(r"[a-z0-9_]{1,32}", c) or c in seen or c in hidden:
+                    continue
+                seen.add(c)
+                cmds.append(BotCommand(c, (str(v or "").strip() or c)[:120]))
+                if len(cmds) >= 100:
+                    break
             self.bot.set_my_commands(cmds)
             return True
         except Exception as exc:

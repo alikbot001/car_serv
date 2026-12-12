@@ -406,7 +406,7 @@ class MainScreensMixin:
             plg_uuid = str(getattr(mod, "UUID", "") or "")
             cmds = self._extract_plugin_commands(module=mod, plugin_uuid=plg_uuid)
             for c, _ in cmds:
-                accounted_cmds.add(c)
+                accounted_cmds.add(str(c or "").lstrip("/").strip().lower())
             main_cmd = next((c for c, _ in cmds if "help" not in c.lower()), None)
             help_cmd = next((c for c, _ in cmds if "help" in c.lower()), None)
             if main_cmd and help_cmd:
@@ -422,7 +422,7 @@ class MainScreensMixin:
 
         tg_cmds = getattr(self.tg, "commands", None) or {}
         for raw_c, desc in tg_cmds.items():
-            c = str(raw_c or "").lstrip("/").strip()
+            c = str(raw_c or "").lstrip("/").strip().lower()
             if c and c not in accounted_cmds:
                 accounted_cmds.add(c)
                 desc_part = f" — {_esc(_trim_text(desc, 60))}" if desc else ""

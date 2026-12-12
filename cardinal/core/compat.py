@@ -488,6 +488,9 @@ class StarvellTelegram:
         if admin_id:
             self.authorized_users[int(admin_id)] = {"username": "admin"}
         self.commands: dict[str, str] = {}
+        self.hidden_commands: set[str] = set()
+        self._registered_msg_keys: set[tuple[Any, ...]] = set()
+        self._registered_cbq_keys: set[tuple[Any, ...]] = set()
         self._state_lock = threading.Lock()
         self.user_states: dict[int, dict[int, dict[str, Any]]] = {}
         self._polling_stop = threading.Event()
@@ -558,6 +561,22 @@ class StarvellTelegram:
     def msg_handler(self, handler, **kwargs):
         if not self.enabled:
             return
+
+        if "commands" in kwargs and kwargs["commands"] is not None:
+            raw_cmds = kwargs["commands"]
+            if isinstance(raw_cmds, str):
+                cmds_key = (raw_cmds.lstrip("/").strip().lower(),)
+            else:
+                cmds_key = tuple(sorted(str(c).lstrip("/").strip().lower() for c in raw_cmds))
+            reg_key = (
+                id(self.bot),
+                getattr(handler, "__module__", ""),
+                getattr(handler, "__qualname__", ""),
+                cmds_key,
+            )
+            if reg_key in self._registered_msg_keys:
+                return
+            self._registered_msg_keys.add(reg_key)
 
         @functools.wraps(handler)
         def _guarded_msg(msg, *args, **kw):

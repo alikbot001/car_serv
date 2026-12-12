@@ -2458,6 +2458,7 @@ def send_or_edit_card(
     msg_id: int | None = None,
     call_id: str | None = None,
     fallback_html: str | None = None,
+    overflow_mode: str = "truncate",
 ) -> Any:
     """Отправляет или обновляет PNG-карточку на месте через edit_message_media без вибрации."""
     if msg is not None:
@@ -2472,6 +2473,20 @@ def send_or_edit_card(
             bot,
             chat_id,
             fallback_html or caption_html,
+            reply_markup=reply_markup,
+            msg=msg,
+            msg_id=msg_id,
+            call_id=call_id,
+        )
+
+    if overflow_mode == "text_fallback" and _visible_html_len(caption_html) > _TG_CAPTION_LIMIT:
+        full_html = fallback_html or caption_html
+        if _visible_html_len(full_html) > 4096:
+            full_html = truncate_tg_html(full_html, 4096)
+        return safe_edit_text(
+            bot,
+            chat_id,
+            full_html,
             reply_markup=reply_markup,
             msg=msg,
             msg_id=msg_id,

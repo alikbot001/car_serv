@@ -773,6 +773,7 @@ class StarvellCardinal:
         self.stop_handlers: list[Any] = []
         self.VERSION = self.VERSION
         self.plugin_commands: dict[str, list[tuple[str, str]]] = {}
+        self.plugin_menu_commands: dict[str, list[tuple[str, str]]] = {}
         self._chat_busy_checkers: list[Callable[[str], bool]] = []
         self.host = PluginHost(self, plugins_dir)
 
@@ -1055,19 +1056,95 @@ class StarvellCardinal:
                 pass
 
     def add_telegram_commands(self, plugin_uuid: str, commands: list[tuple[str, str, bool]] | Any = None, *args, **kwargs):
-        if isinstance(commands, list):
-            key = str(plugin_uuid or "")
-            bucket = self.plugin_commands.setdefault(key, [])
-            existing = {c for c, _ in bucket}
+        if isinstance(commands, dict):
+            entries: list[tuple[Any, Any, bool]] = [(k, v, True) for k, v in commands.items()]
+        elif isinstance(commands, (list, tuple)):
+            entries = []
             for item in commands:
                 if isinstance(item, (tuple, list)) and len(item) >= 2:
-                    cmd_raw = str(item[0])
-                    desc = str(item[1])
-                    self.telegram.commands[cmd_raw] = desc
-                    cmd_norm = cmd_raw.lstrip("/").strip()
-                    if cmd_norm and cmd_norm not in existing:
-                        existing.add(cmd_norm)
-                        bucket.append((cmd_norm, desc))
+                    add_to_menu = bool(item[2]) if len(item) >= 3 else True
+                    entries.append((item[0], item[1], add_to_menu))
+        else:
+            return
+
+        key = str(plugin_uuid or "")
+        bucket = self.plugin_commands.setdefault(key, [])
+        existing = {str(c).lstrip("/").strip().lower() for c, _ in bucket}
+        menu_bucket = self.plugin_menu_commands.setdefault(key, [])
+        existing_menu = {str(c).lstrip("/").strip().lower() for c, _ in menu_bucket}
+
+        tg_cmds = getattr(self.telegram, "commands", None)
+        hidden_cmds = getattr(self.telegram, "hidden_commands", None)
+        if not isinstance(hidden_cmds, set):
+            hidden_cmds = set()
+            try:
+                self.telegram.hidden_commands = hidden_cmds
+            except Exception:
+                pass
+
+        for cmd_raw, desc_raw, add_to_menu in entries:
+            cmd_norm = str(cmd_raw or "").lstrip("/").strip().lower()
+            if not cmd_norm or not re.fullmatch(r"[a-z0-9_]{1,32}", cmd_norm):
+                continue
+            desc = str(desc_raw or "").strip()
+
+            if cmd_norm not in existing:
+                existing.add(cmd_norm)
+                bucket.append((cmd_norm, desc))
+
+            if add_to_menu:
+                if isinstance(tg_cmds, dict):
+                    existing_desc = None
+                    legacy_keys = [
+                        k for k in list(tg_cmds.keys())
+                        if str(k or "").lstrip("/").strip().lower() == cmd_norm
+                    ]
+                    for lk in legacy_keys:
+                        if existing_desc is None:
+                            existing_desc = tg_cmds.get(lk)
+                        if lk != cmd_norm:
+                            tg_cmds.pop(lk, None)
+                    if cmd_norm not in tg_cmds:
+                        tg_cmds[cmd_norm] = existing_desc if existing_desc is not None else desc
+                if cmd_norm not in existing_menu:
+                    existing_menu.add(cmd_norm)
+                    menu_bucket.append((cmd_norm, desc))
+            else:
+                if not (
+                    isinstance(tg_cmds, dict)
+                    and any(str(k or "").lstrip("/").strip().lower() == cmd_norm for k in tg_cmds)
+                ):
+                    hidden_cmds.add(cmd_norm)
+
+    def clear_plugin_commands(self, plugin_uuid: str) -> None:
+        key = str(plugin_uuid or "")
+        removed_all = self.plugin_commands.pop(key, [])
+        removed_menu = self.plugin_menu_commands.pop(key, [])
+
+        still_menu = {
+            str(c).lstrip("/").strip().lower()
+            for cmds in self.plugin_menu_commands.values()
+            for c, _ in cmds
+        }
+        tg_cmds = getattr(self.telegram, "commands", None)
+        if isinstance(tg_cmds, dict):
+            removed_menu_names = {str(c).lstrip("/").strip().lower() for c, _ in removed_menu}
+            for k in list(tg_cmds.keys()):
+                norm_k = str(k or "").lstrip("/").strip().lower()
+                if norm_k in removed_menu_names and norm_k not in still_menu:
+                    tg_cmds.pop(k, None)
+
+        hidden_cmds = getattr(self.telegram, "hidden_commands", None)
+        if isinstance(hidden_cmds, set):
+            still_hidden = {
+                str(c).lstrip("/").strip().lower()
+                for cmds in self.plugin_commands.values()
+                for c, _ in cmds
+            } - still_menu
+            for c, _ in removed_all:
+                norm_c = str(c).lstrip("/").strip().lower()
+                if norm_c not in still_hidden:
+                    hidden_cmds.discard(norm_c)
 
     def add_plugin_commands(self, *args, **kwargs):
         return None

@@ -88,7 +88,7 @@ class SettingsScreensMixin:
                 f"❌ {err}"
             )
             kb.add(_btn("🔄 Проверить снова", "sc:upd"))
-            kb.add(_btn("⬅️ Назад", "sc:settings"))
+            kb.add(_btn("⬅️ Назад", "sc:cfg"))
             return text, kb
 
         remote_ver = str(res.get("remote_version") or local_ver)
@@ -109,7 +109,7 @@ class SettingsScreensMixin:
         else:
             lines.append("\n✅ У вас уже установлена последняя версия.")
             kb.add(_btn("🔄 Проверить снова", "sc:upd"))
-        kb.add(_btn("⬅️ Назад", "sc:settings"))
+        kb.add(_btn("⬅️ Назад", "sc:cfg"))
         return "\n".join(lines), kb
 
     def tech_text_and_kb(self) -> tuple[str, Any]:
@@ -247,7 +247,7 @@ class SettingsScreensMixin:
                     msg_lines.append("\nНажмите «🔄 Перезапустить», чтобы применить изменения.")
                     rst_kb = InlineKeyboardMarkup(row_width=1)
                     rst_kb.add(_btn("🔄 Перезапустить", "sc:rst", style="primary"))
-                    rst_kb.add(_btn("⬅️ Назад", "sc:settings"))
+                    rst_kb.add(_btn("⬅️ Назад", "sc:cfg"))
                     try:
                         self._safe_send(cid, "\n".join(msg_lines), reply_markup=rst_kb)
                     except Exception as exc:
@@ -256,7 +256,7 @@ class SettingsScreensMixin:
                     err = _esc(res.get("error") or "Неизвестная ошибка при обновлении.")
                     err_kb = InlineKeyboardMarkup(row_width=1)
                     err_kb.add(_btn("🔄 Проверить снова", "sc:upd"))
-                    err_kb.add(_btn("⬅️ Назад", "sc:settings"))
+                    err_kb.add(_btn("⬅️ Назад", "sc:cfg"))
                     try:
                         self._safe_send(
                             cid,

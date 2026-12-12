@@ -88,7 +88,7 @@ class PluginsScreensMixin:
         seen: set[str] = set()
 
         def _add(cmd_val: Any, desc_val: Any = "") -> None:
-            c = str(cmd_val or "").lstrip("/").strip()
+            c = str(cmd_val or "").lstrip("/").strip().lower()
             if c and c not in seen:
                 seen.add(c)
                 out.append((c, str(desc_val or "").strip()))
@@ -100,7 +100,10 @@ class PluginsScreensMixin:
                     _add(item[0], item[1] if len(item) >= 2 else "")
 
         raw_cmds = getattr(module, "COMMANDS", None) if module is not None else ast_commands
-        if isinstance(raw_cmds, (list, tuple)):
+        if isinstance(raw_cmds, dict):
+            for k, v in raw_cmds.items():
+                _add(k, v)
+        elif isinstance(raw_cmds, (list, tuple)):
             for item in raw_cmds:
                 if isinstance(item, (tuple, list)) and len(item) >= 1:
                     _add(item[0], item[1] if len(item) >= 2 else "")
@@ -138,16 +141,25 @@ class PluginsScreensMixin:
             try:
                 src_text = target_path.read_text(encoding="utf-8-sig", errors="ignore")
                 tree = ast.parse(src_text)
+                _meta_keys = ("NAME", "VERSION", "DESCRIPTION", "CREDITS", "UUID", "COMMANDS")
                 for node in tree.body:
                     if isinstance(node, ast.Assign):
                         for t in node.targets:
-                            if isinstance(t, ast.Name) and t.id in (
-                                "NAME", "VERSION", "DESCRIPTION", "CREDITS", "UUID", "COMMANDS"
-                            ):
+                            if isinstance(t, ast.Name) and t.id in _meta_keys:
                                 try:
                                     meta[t.id] = ast.literal_eval(node.value)
                                 except Exception:
                                     pass
+                    elif isinstance(node, ast.AnnAssign):
+                        if (
+                            isinstance(node.target, ast.Name)
+                            and node.target.id in _meta_keys
+                            and node.value is not None
+                        ):
+                            try:
+                                meta[node.target.id] = ast.literal_eval(node.value)
+                            except Exception:
+                                pass
             except Exception:
                 pass
 
