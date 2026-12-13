@@ -284,6 +284,30 @@ class LotsScreensMixin:
                 self.cardinal.api.offer_partial_update(pid, isActive=new_act)
                 with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
                     hit["isActive"] = new_act
+                try:
+                    offer_fn = getattr(self.store, "offer", None)
+                    bind_fn = getattr(self.store, "bind_offer", None)
+                    if callable(offer_fn) and callable(bind_fn):
+                        row = offer_fn(pid)
+                        if isinstance(row, dict):
+                            bind_fn(
+                                pid,
+                                title=str(row.get("title") or ""),
+                                node=str(row.get("node") or ""),
+                                price_kopeks=int(row.get("price_kopeks") or 0),
+                                availability=row.get("availability"),
+                                is_active=new_act,
+                                extra=row.get("extra") if isinstance(row.get("extra"), dict) else None,
+                            )
+                except Exception as exc:
+                    log.debug("sc:ot store sync(%s) error: %s", pid, exc)
+                try:
+                    web_client = getattr(self.cardinal, "web", None)
+                    inv_fn = getattr(web_client, "invalidate_offers_cache", None) if web_client is not None else None
+                    if callable(inv_fn):
+                        inv_fn()
+                except Exception as exc:
+                    log.debug("sc:ot invalidate_offers_cache error: %s", exc)
                 self._safe_answer(call.id, "🟢 Включён" if new_act else "⚪ Выключен")
                 text, kb = self.offers_text_and_kb(page=self._offers_page, refresh=False, fetch=False)
             else:

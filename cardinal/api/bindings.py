@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS blacklist (
 );
 CREATE INDEX IF NOT EXISTS idx_seen_messages_chat ON seen_messages(chat_id, seen_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_chats_peer ON chats(peer_public_id, updated_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_order_short_ids_created ON order_short_ids(created_ts DESC);
 """
 
 
@@ -114,6 +115,7 @@ class Store:
         self._local = threading.local()
         self._conns_lock = threading.Lock()
         self._conns: list[sqlite3.Connection] = []
+        self._conn_gen: int = 0
         self._tg_link_writes = 0
         with self._lock, self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -147,15 +149,18 @@ class Store:
             conn.execute("ALTER TABLE chats ADD COLUMN remote_updated_at TEXT NOT NULL DEFAULT ''")
 
     def _get_thread_conn(self) -> sqlite3.Connection:
+        with self._conns_lock:
+            gen = self._conn_gen
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None:
+        if conn is not None and getattr(self._local, "gen", None) == gen:
             return conn
-        conn = sqlite3.connect(self.path, timeout=30)
+        conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=NORMAL")
-        self._local.conn = conn
         with self._conns_lock:
+            self._local.conn = conn
+            self._local.gen = self._conn_gen
             self._conns.append(conn)
         return conn
 
@@ -175,14 +180,15 @@ class Store:
     def close(self) -> None:
         """Закрывает все открытые SQLite-соединения во всех потоках."""
         with self._lock, self._conns_lock:
+            self._conn_gen += 1
             for conn in self._conns:
                 try:
                     conn.close()
                 except Exception:
                     pass
             self._conns.clear()
-            if hasattr(self._local, "conn"):
-                self._local.conn = None
+            self._local.conn = None
+            self._local.gen = self._conn_gen
 
     # ---------------------------------------------------------------- лоты
     def bind_offer(self, offer_id: str, title: str = "", node: str = "", price_kopeks: int = 0,
@@ -429,9 +435,19 @@ class Store:
         price: float = 0.0,
         display_id: str = "",
         status: str = "CREATED",
+        created_ts: int | None = None,
+        overwrite_created_ts: bool = False,
     ) -> int:
         oid = str(order_id)
-        now_ts = int(time.time())
+        has_explicit_ts = created_ts is not None and not isinstance(created_ts, bool) and int(created_ts) > 0
+        eff_ts = int(created_ts) if has_explicit_ts else int(time.time())
+        if overwrite_created_ts and has_explicit_ts:
+            created_ts_expr = " created_ts = excluded.created_ts,"
+        else:
+            created_ts_expr = (
+                " created_ts = CASE WHEN order_short_ids.created_ts > 0"
+                " THEN order_short_ids.created_ts ELSE excluded.created_ts END,"
+            )
         with self._lock, self._conn() as conn:
             conn.execute(
                 "INSERT INTO order_short_ids("
@@ -445,8 +461,8 @@ class Store:
                 " amount = CASE WHEN excluded.amount > 0 THEN excluded.amount ELSE order_short_ids.amount END,"
                 " price = CASE WHEN excluded.price > 0 THEN excluded.price ELSE order_short_ids.price END,"
                 " display_id = CASE WHEN excluded.display_id != '' THEN excluded.display_id ELSE order_short_ids.display_id END,"
-                " created_ts = CASE WHEN order_short_ids.created_ts > 0 THEN order_short_ids.created_ts ELSE excluded.created_ts END,"
-                " status = CASE WHEN excluded.status != '' THEN excluded.status ELSE order_short_ids.status END",
+                + created_ts_expr
+                + " status = CASE WHEN excluded.status != '' THEN excluded.status ELSE order_short_ids.status END",
                 (
                     oid,
                     str(buyer_id or ""),
@@ -456,7 +472,7 @@ class Store:
                     int(amount or 1),
                     float(price or 0.0),
                     str(display_id or ""),
-                    now_ts,
+                    eff_ts,
                     str(status or "CREATED"),
                 ),
             )
@@ -475,7 +491,7 @@ class Store:
                 " COALESCE(SUM(CASE WHEN COALESCE(NULLIF(o.created_ts, 0), s.seen_ts, 0) >= ? THEN o.price ELSE 0.0 END), 0.0) AS week_rev_rub"
                 " FROM order_short_ids o"
                 " LEFT JOIN seen_orders s ON s.order_id = o.order_id"
-                " WHERE UPPER(COALESCE(NULLIF(o.status, ''), NULLIF(s.status, ''), 'CREATED')) NOT IN ('REFUNDED', 'CANCELLED', 'CANCELED')",
+                " WHERE UPPER(COALESCE(NULLIF(o.status, ''), NULLIF(s.status, ''), 'CREATED')) NOT IN ('REFUND', 'REFUNDED', 'CANCELLED', 'CANCELED')",
                 (t_ts, t_ts, w_ts, w_ts),
             ).fetchone()
         if not row:

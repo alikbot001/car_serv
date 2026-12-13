@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,12 @@ _PROTECTED_TOP_DIRS = frozenset({
     ".git",
     "__pycache__",
 })
+_PROTECTED_TOP_DIRS_LOWER = frozenset(d.lower() for d in _PROTECTED_TOP_DIRS)
+
+MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
+MAX_SINGLE_FILE_BYTES = 25 * 1024 * 1024
+_STREAM_CHUNK_SIZE = 64 * 1024
 
 OBSOLETE_V30_ROOT_FILES: frozenset[str] = frozenset({
     "run.py",
@@ -103,12 +110,13 @@ def is_protected_path(rel_path: str) -> bool:
     if not parts:
         return True
 
-    top = parts[0]
-    if top in _PROTECTED_TOP_DIRS:
+    parts_lower = [p.lower() for p in parts]
+    top_lower = parts_lower[0]
+    if top_lower in _PROTECTED_TOP_DIRS_LOWER:
         return True
-    if "__pycache__" in parts or ".git" in parts:
+    if "__pycache__" in parts_lower or ".git" in parts_lower:
         return True
-    if top == ".env" or (top.startswith(".env.") and top != ".env.example"):
+    if top_lower == ".env" or (top_lower.startswith(".env.") and top_lower != ".env.example"):
         return True
     return False
 
@@ -186,6 +194,35 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, preserve_sh_exec: bool = Tru
         except OSError:
             pass
         raise
+
+
+def _atomic_replace_file(src_path: Path, dest: Path, *, preserve_sh_exec: bool = True) -> None:
+    """Атомарно переносит подготовленный файл src_path в dest с ретраями при PermissionError."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if preserve_sh_exec and os.name == "posix" and dest.suffix == ".sh":
+        try:
+            os.chmod(src_path, 0o755)
+        except OSError:
+            pass
+
+    last_exc: PermissionError | None = None
+    for attempt in range(1, 5):
+        try:
+            os.replace(src_path, dest)
+            last_exc = None
+            break
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(0.25 * attempt)
+    if last_exc is not None:
+        raise last_exc
+
+    if preserve_sh_exec and os.name == "posix" and dest.suffix == ".sh":
+        try:
+            os.chmod(dest, 0o755)
+        except OSError:
+            pass
 
 
 def _cleanup_obsolete_root_files(
@@ -344,28 +381,67 @@ def apply_update(
     req_file = root_path / "requirements.txt"
     old_req_bytes = req_file.read_bytes() if req_file.is_file() else None
 
-    _emit(f"Скачиваю архив обновления из {repo}...")
-    try:
-        resp = requests.get(
-            zip_url,
-            timeout=timeout,
-            headers={"User-Agent": USER_AGENT},
-        )
-        if resp.status_code != 200:
-            return _err(f"Не удалось скачать архив обновления (HTTP {resp.status_code}).")
-        archive_bytes = resp.content
-    except requests.Timeout:
-        return _err("Превышено время ожидания при скачивании архива обновления.")
-    except requests.RequestException as exc:
-        return _err(f"Ошибка сети при скачивании обновления: {exc}")
+    _emit("Скачиваю архив обновления...")
 
     written_rel_paths: set[str] = set()
     updated_count = 0
 
     with tempfile.TemporaryDirectory(prefix="starvell_upd_") as tmp_dir:
         zip_path = Path(tmp_dir) / "update.zip"
-        zip_path.write_bytes(archive_bytes)
+        resp = None
+        try:
+            resp = requests.get(
+                zip_url,
+                timeout=timeout,
+                headers={"User-Agent": USER_AGENT},
+                stream=True,
+            )
+            if resp.status_code != 200:
+                return _err(f"Не удалось скачать архив обновления (HTTP {resp.status_code}).")
 
+            headers = getattr(resp, "headers", None)
+            if isinstance(headers, dict) or hasattr(headers, "get"):
+                raw_cl = headers.get("Content-Length") if headers is not None else None
+                if isinstance(raw_cl, (int, str)) and str(raw_cl).strip().isdigit():
+                    if int(str(raw_cl).strip()) > MAX_ARCHIVE_BYTES:
+                        return _err(
+                            f"Размер архива обновления превышает допустимый лимит ({MAX_ARCHIVE_BYTES // (1024 * 1024)} МБ)."
+                        )
+
+            downloaded = 0
+            iter_fn = getattr(resp, "iter_content", None)
+            with open(zip_path, "wb") as zout:
+                if callable(iter_fn):
+                    for chunk in iter_fn(chunk_size=_STREAM_CHUNK_SIZE):
+                        if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+                            continue
+                        downloaded += len(chunk)
+                        if downloaded > MAX_ARCHIVE_BYTES:
+                            return _err(
+                                f"Размер архива обновления превышает допустимый лимит ({MAX_ARCHIVE_BYTES // (1024 * 1024)} МБ)."
+                            )
+                        zout.write(chunk)
+                if downloaded == 0:
+                    raw_content = getattr(resp, "content", None)
+                    if isinstance(raw_content, (bytes, bytearray)) and raw_content:
+                        if len(raw_content) > MAX_ARCHIVE_BYTES:
+                            return _err(
+                                f"Размер архива обновления превышает допустимый лимит ({MAX_ARCHIVE_BYTES // (1024 * 1024)} МБ)."
+                            )
+                        zout.write(raw_content)
+        except requests.Timeout:
+            return _err("Превышено время ожидания при скачивании архива обновления.")
+        except requests.RequestException as exc:
+            return _err(f"Ошибка сети при скачивании обновления: {exc}")
+        finally:
+            if resp is not None and callable(getattr(resp, "close", None)):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+        stage_dir = Path(tempfile.mkdtemp(prefix=".starvell_upd_stage_", dir=str(root_path)))
+        backup_dir = Path(tempfile.mkdtemp(prefix=".starvell_upd_bak_", dir=str(root_path)))
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 infos = zf.infolist()
@@ -381,8 +457,8 @@ def apply_update(
                 # Определяем общий корневой каталог GitHub (например, car_serv-main/)
                 root_prefix = _detect_single_root_prefix([p for _, p in parsed_entries])
 
-                # Шаг 2: собираем список файлов к копированию
-                files_to_write: list[tuple[zipfile.ZipInfo, str, Path]] = []
+                # Шаг 2: собираем список файлов к распаковке и проверяем лимиты
+                files_to_write: list[tuple[zipfile.ZipInfo, str, Path, Path]] = []
                 for info, parts in parsed_entries:
                     if info.is_dir():
                         continue
@@ -397,20 +473,74 @@ def apply_update(
                         dest.relative_to(root_path)
                     except ValueError as exc:
                         raise ValueError(f"Выход за пределы каталога проекта (Zip-Slip): {info.filename!r}") from exc
-                    files_to_write.append((info, rel_str, dest))
+                    if info.file_size > MAX_SINGLE_FILE_BYTES:
+                        raise ValueError(
+                            f"Файл {rel_str} превышает максимальный размер ({MAX_SINGLE_FILE_BYTES // (1024 * 1024)} МБ)."
+                        )
+                    staged = stage_dir / Path(*rel_parts)
+                    files_to_write.append((info, rel_str, dest, staged))
 
                 _emit(f"Распаковываю и обновляю файлы ({len(files_to_write)})...")
-                for info, rel_str, dest in files_to_write:
-                    data = zf.read(info)
-                    _atomic_write_bytes(dest, data, preserve_sh_exec=True)
+
+                # Шаг 2.1: потоковая распаковка во временный staging-каталог с контролем реального размера
+                total_uncompressed = 0
+                for info, rel_str, _dest, staged in files_to_write:
+                    staged.parent.mkdir(parents=True, exist_ok=True)
+                    file_written = 0
+                    with zf.open(info, "r") as src_fh, open(staged, "wb") as dst_fh:
+                        while True:
+                            chunk = src_fh.read(_STREAM_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            file_written += len(chunk)
+                            total_uncompressed += len(chunk)
+                            if file_written > MAX_SINGLE_FILE_BYTES:
+                                raise ValueError(
+                                    f"Файл {rel_str} превышает максимальный размер ({MAX_SINGLE_FILE_BYTES // (1024 * 1024)} МБ)."
+                                )
+                            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                                raise ValueError(
+                                    f"Суммарный размер распакованных файлов превышает лимит ({MAX_TOTAL_UNCOMPRESSED_BYTES // (1024 * 1024)} МБ)."
+                                )
+                            dst_fh.write(chunk)
+                        dst_fh.flush()
+                        try:
+                            os.fsync(dst_fh.fileno())
+                        except OSError:
+                            pass
+
+            # Шаг 2.2: атомарное применение с резервным копированием и откатом при сбое ввода-вывода
+            applied: list[tuple[Path, Path | None]] = []
+            try:
+                for _info, rel_str, dest, staged in files_to_write:
+                    bak_path: Path | None = None
+                    if dest.exists() and dest.is_file():
+                        bak_path = backup_dir / Path(*rel_str.split("/"))
+                        bak_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(dest, bak_path)
+                    _atomic_replace_file(staged, dest, preserve_sh_exec=True)
+                    applied.append((dest, bak_path))
                     written_rel_paths.add(rel_str)
                     updated_count += 1
+            except Exception:
+                for dest, bak_path in reversed(applied):
+                    try:
+                        if bak_path is not None and bak_path.exists():
+                            _atomic_replace_file(bak_path, dest, preserve_sh_exec=True)
+                        elif dest.exists():
+                            dest.unlink()
+                    except Exception as rb_exc:
+                        log.warning("Не удалось откатить файл %s: %s", dest, rb_exc)
+                raise
         except zipfile.BadZipFile:
             return _err("Скачанный архив обновления повреждён (некорректный ZIP).")
         except ValueError as exc:
             return _err(f"Обновление заблокировано системой безопасности: {exc}")
         except Exception as exc:
             return _err(f"Ошибка при распаковке обновления: {exc}")
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
     # Шаг 2.5: безопасная очистка устаревших корневых файлов v3.0.x при переходе на cardinal/ + main.py
     cleaned_count = _cleanup_obsolete_root_files(root_path, written_rel_paths, emit=_emit)
@@ -426,9 +556,12 @@ def apply_update(
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=180,
             )
             if proc.returncode != 0:
                 _emit(f"Предупреждение: pip install завершился с кодом {proc.returncode}.")
+        except subprocess.TimeoutExpired:
+            _emit("Предупреждение: pip install превысил таймаут (180 с) и был прерван.")
         except Exception as exc:
             _emit(f"Предупреждение: не удалось запустить pip install ({exc}).")
 

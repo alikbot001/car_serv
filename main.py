@@ -433,7 +433,13 @@ def cmd_status(_: argparse.Namespace) -> int:
         f" | в холде: {kopeks_to_rub(balance['heldRubBalance'])} ₽"
         f" | к выводу: {kopeks_to_rub(balance['withdrawableRubBalance'])} ₽"
     )
-    print(f"USDT/RUB для вывода: {rate.get('course')}")
+    rate_val = None
+    if isinstance(rate, dict):
+        for rk in ("course", "rate", "value", "price", "buyRate", "sellRate", "usdtRub"):
+            if rate.get(rk) is not None:
+                rate_val = rate[rk]
+                break
+    print(f"USDT/RUB для вывода: {rate_val}")
     print(f"последних заказов: {len(orders.get('data') or [])}, есть ещё: {orders.get('hasMore')}")
     return 0
 
@@ -599,8 +605,11 @@ def cmd_poll(args: argparse.Namespace) -> int:
         print(f"ошибка запуска Starvell Cardinal: {exc}", file=sys.stderr)
         return 1
 
+    received_signal: list[int] = []
+
     def _handle_signal(signum, _frame) -> None:
-        logging.getLogger("starvell.run").info("получен сигнал %s — завершаю работу...", signum)
+        if not received_signal:
+            received_signal.append(signum)
         cardinal_app._stop_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -614,6 +623,8 @@ def cmd_poll(args: argparse.Namespace) -> int:
         cardinal_app.start(interval=interval, once=args.once)
     except KeyboardInterrupt:
         cardinal_app.stop()
+    if received_signal:
+        logging.getLogger("starvell.run").info("получен сигнал %s — работа завершена.", received_signal[0])
     return 0
 
 

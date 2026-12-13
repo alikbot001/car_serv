@@ -5,7 +5,10 @@ import copy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from email.utils import parsedate_to_datetime
+import io
+import ipaddress
 import json
+import logging
 import math
 import os
 import random
@@ -13,11 +16,12 @@ import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
 
+from cardinal.api.seller_api import kopeks_to_rub
 from cardinal.core.errors import StarvellErrorCode, TranslatedStarvellError, translate_starvell_error
 
 BASE_URL = "https://starvell.com"
@@ -38,9 +42,50 @@ DESCRIPTION_MAX = 2500
 POST_PAYMENT_MAX = 800
 GOODS_INSTRUCTION_MAX = 1000
 IMAGE_MAX_BYTES = 5 * 1024 * 1024
+AVATAR_MAX_DIMENSION = 8192
+AVATAR_MAX_PIXELS = 25_000_000
+
+log = logging.getLogger("starvell.web")
 
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_GIF_MAGIC = (b"GIF87a", b"GIF89a")
+_AVATAR_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+AVATAR_CDN_URL_TEMPLATE = "https://cdn.starvell.com/avatars/{uuid}.jpg"
+_AVATAR_ALLOWED_EXACT_HOSTS = frozenset({
+    "starvell.com",
+    "cdn.starvell.com",
+})
+_AVATAR_ALLOWED_HOST_SUFFIXES = (
+    ".starvell.com",
+    ".selstorage.ru",
+    ".yandexcloud.net",
+    ".amazonaws.com",
+    ".cloudflarestorage.com",
+    ".cloudfront.net",
+    ".googleusercontent.com",
+    ".gravatar.com",
+)
+_AVATAR_SOURCE_KEYS = (
+    "avatar",
+    "avatarUrl",
+    "avatar_url",
+    "image",
+    "imageUrl",
+    "photo",
+    "photoUrl",
+)
+_AVATAR_DICT_KEYS = (
+    "url",
+    "src",
+    "original",
+    "large",
+    "medium",
+    "path",
+    "id",
+)
 
 _PRICE_DECIMALS_LOCK = threading.RLock()
 CATEGORY_PRICE_MAX_DECIMALS: dict[int, int] = {182: 1}
@@ -284,6 +329,130 @@ def _extract_error_message(data: Any) -> str:
         if data.get("detail"):
             return str(data["detail"])
     return str(data)[:300]
+
+
+def _parse_iso_ts_float(value: Any) -> float | None:
+    """Парсит ISO-8601 UTC строку (включая суффикс 'Z') в epoch seconds (float); None при ошибке."""
+    if not value or not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    try:
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = float(dt.timestamp())
+        return ts if math.isfinite(ts) else None
+    except Exception:
+        return None
+
+
+def parse_wallet_holds(
+    page_props: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Извлекает и сортирует активные удержания (hold) из props.pageProps страницы /wallet."""
+    if not isinstance(page_props, dict):
+        raise StarvellWebError(
+            "Некорректный формат pageProps на /wallet",
+            status=200,
+            code=StarvellErrorCode.TRANSIENT,
+        )
+
+    raw_tx = page_props.get("transactions")
+    if isinstance(raw_tx, dict):
+        raw_items = raw_tx.get("items")
+    elif isinstance(raw_tx, list):
+        raw_items = raw_tx
+    else:
+        raise StarvellWebError(
+            "Некорректный формат поля transactions на /wallet",
+            status=200,
+            code=StarvellErrorCode.TRANSIENT,
+        )
+
+    if raw_items is None:
+        raw_items = []
+    elif not isinstance(raw_items, list):
+        raise StarvellWebError(
+            "Некорректный формат списка транзакций на /wallet",
+            status=200,
+            code=StarvellErrorCode.TRANSIENT,
+        )
+
+    local_wall_ts = time.time()
+    server_now_ts: float | None = None
+    if now_ts is not None:
+        server_now_ts = float(now_ts)
+    else:
+        raw_srv = page_props.get("serverTimeNow")
+        if isinstance(raw_srv, (int, float)) and not isinstance(raw_srv, bool):
+            fval = float(raw_srv)
+            if math.isfinite(fval) and fval > 0:
+                if fval > 1e11:
+                    server_now_ts = fval / 1000.0
+                elif fval > 1e9:
+                    server_now_ts = fval
+        if server_now_ts is None:
+            server_now_ts = local_wall_ts
+
+    clock_offset_sec = server_now_ts - local_wall_ts
+
+    items: list[dict[str, Any]] = []
+    for tx in raw_items:
+        if not isinstance(tx, dict):
+            continue
+        if str(tx.get("direction") or "").upper() != "INCOME":
+            continue
+        if str(tx.get("status") or "").upper() != "COMPLETED":
+            continue
+        release_ts = _parse_iso_ts_float(tx.get("fundsReleaseAt"))
+        if release_ts is None or release_ts <= server_now_ts:
+            continue
+        raw_amount = tx.get("amount")
+        if raw_amount is None or isinstance(raw_amount, bool):
+            continue
+        if isinstance(raw_amount, float) and not math.isfinite(raw_amount):
+            continue
+        try:
+            amount_kopeks = int(raw_amount)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if amount_kopeks <= 0:
+            continue
+
+        items.append({
+            "id": str(tx.get("id") or "").strip(),
+            "order_short_id": str(tx.get("orderShortId") or "").strip(),
+            "amount_kopeks": amount_kopeks,
+            "amount_rub": kopeks_to_rub(amount_kopeks),
+            "release_at": str(tx.get("fundsReleaseAt") or "").strip(),
+            "release_ts": release_ts,
+            "remaining_sec": max(0, int(release_ts - server_now_ts)),
+            "type": str(tx.get("type") or "").strip(),
+            "created_at": str(tx.get("createdAt") or "").strip(),
+        })
+
+    items.sort(key=lambda it: (it["release_ts"], it["id"]))
+    total_kopeks = sum(it["amount_kopeks"] for it in items)
+    return {
+        "available": True,
+        "source": "web_wallet",
+        "server_now_ts": server_now_ts,
+        "clock_offset_sec": clock_offset_sec,
+        "items": items,
+        "count": len(items),
+        "total_kopeks": total_kopeks,
+        "total_rub": kopeks_to_rub(total_kopeks),
+        "next_release_ts": items[0]["release_ts"] if items else None,
+        "next_release_kopeks": items[0]["amount_kopeks"] if items else 0,
+        "fetched_at": time.monotonic(),
+        "error": "",
+    }
 
 
 def _is_login_redirect_url(url: str) -> bool:
@@ -573,6 +742,241 @@ def _collect_category_filters(
     return deduped
 
 
+
+
+def resolve_avatar_url(raw_avatar: Any) -> str:
+    """Преобразует UUID, относительный путь, dict или HTTPS URL аватара в полный URL."""
+    if raw_avatar is None:
+        return ""
+    if isinstance(raw_avatar, dict):
+        for key in _AVATAR_DICT_KEYS:
+            val = raw_avatar.get(key)
+            if val:
+                resolved = resolve_avatar_url(val)
+                if resolved:
+                    return resolved
+        return ""
+    if not isinstance(raw_avatar, str):
+        return ""
+    raw = raw_avatar.strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low.startswith("https://"):
+        return raw
+    if low.startswith("http://"):
+        try:
+            parsed = urlparse(raw)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if host and _is_starvell_host(host):
+                return "https://" + raw[len("http://"):]
+        except Exception:
+            pass
+        return raw
+    if _AVATAR_UUID_RE.match(raw):
+        return AVATAR_CDN_URL_TEMPLATE.format(uuid=raw)
+    if raw.startswith("//"):
+        return "https:" + raw
+    return urljoin(BASE_URL + "/", raw)
+
+
+def extract_avatar_url(*sources: dict[str, Any] | None) -> str:
+    """Извлекает и нормализует URL аватара из одного или нескольких dict (StarvellWeb.me / SellerAPI.me)."""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in _AVATAR_SOURCE_KEYS:
+            val = src.get(key)
+            if val:
+                url = resolve_avatar_url(val)
+                if url:
+                    return url
+    return ""
+
+
+def _is_starvell_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return h == "starvell.com" or h.endswith(".starvell.com")
+
+
+def is_allowed_avatar_url(url: str) -> bool:
+    """Проверяет URL аватара против SSRF: HTTPS, стандартный порт, allowlist хостов, запрет IP/localhost."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        port = parsed.port
+    except Exception:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "https":
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    if host in _AVATAR_ALLOWED_EXACT_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in _AVATAR_ALLOWED_HOST_SUFFIXES)
+
+
+def _has_image_magic(raw: bytes) -> bool:
+    if not raw:
+        return False
+    if raw.startswith(_JPEG_MAGIC) or raw.startswith(_PNG_MAGIC) or raw.startswith(_GIF_MAGIC):
+        return True
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def normalize_avatar_bytes(raw_bytes: bytes, content_type: str = "") -> bytes | None:
+    """Проверяет и нормализует байты аватара в RGB <= 1024x1024 JPEG/PNG для Telegram."""
+    if not raw_bytes or len(raw_bytes) > IMAGE_MAX_BYTES:
+        return None
+    ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not (ct.startswith("image/") or _has_image_magic(raw_bytes)):
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        if raw_bytes.startswith(_JPEG_MAGIC) or raw_bytes.startswith(_PNG_MAGIC):
+            return raw_bytes
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as probe:
+            w, h = probe.width, probe.height
+            if (
+                w <= 0
+                or h <= 0
+                or w > AVATAR_MAX_DIMENSION
+                or h > AVATAR_MAX_DIMENSION
+                or (w * h) > AVATAR_MAX_PIXELS
+            ):
+                return None
+            probe.verify()
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (15, 23, 42))
+                bg.paste(rgba, mask=rgba.split()[3])
+                out_img = bg
+            elif img.mode != "RGB":
+                out_img = img.convert("RGB")
+            else:
+                out_img = img.copy()
+            out_img.thumbnail((1024, 1024))
+            buf = io.BytesIO()
+            out_img.save(buf, format="JPEG", quality=90)
+            data = buf.getvalue()
+            return data if data and len(data) <= IMAGE_MAX_BYTES else None
+    except Exception as exc:
+        log.debug("normalize_avatar_bytes error: %s", exc)
+        return None
+
+
+def fetch_avatar_image(
+    url: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: tuple[float, float] = (5.0, 10.0),
+    max_bytes: int = IMAGE_MAX_BYTES,
+    max_redirects: int = 3,
+) -> bytes | None:
+    """Безопасно скачивает и нормализует аватар с проверкой SSRF, лимитом 5 МБ и таймаутами."""
+    cur_url = resolve_avatar_url(url)
+    if not is_allowed_avatar_url(cur_url):
+        log.debug("avatar URL rejected by SSRF allowlist: %r", cur_url[:160])
+        return None
+
+    own_session: requests.Session | None = None
+    try:
+        for _ in range(max_redirects + 1):
+            parsed = urlparse(cur_url)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if session is not None and (parsed.scheme or "").lower() == "https" and _is_starvell_host(host):
+                http_client = session
+            else:
+                if own_session is None:
+                    own_session = requests.Session()
+                    own_session.headers.update({"User-Agent": UA, "Accept": "image/*,*/*;q=0.8"})
+                http_client = own_session
+
+            resp = http_client.get(
+                cur_url,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+            try:
+                status = int(getattr(resp, "status_code", 0) or 0)
+                headers = getattr(resp, "headers", None) or {}
+                if status in (301, 302, 303, 307, 308):
+                    loc = headers.get("Location") or headers.get("location")
+                    if not loc:
+                        return None
+                    next_url = urljoin(cur_url, str(loc).strip())
+                    if not is_allowed_avatar_url(next_url):
+                        log.debug("avatar redirect rejected by SSRF allowlist: %r", next_url[:160])
+                        return None
+                    cur_url = next_url
+                    continue
+                if status != 200:
+                    return None
+
+                cl_raw = headers.get("Content-Length") or headers.get("content-length")
+                if cl_raw is not None:
+                    try:
+                        if int(str(cl_raw).strip()) > max_bytes:
+                            return None
+                    except ValueError:
+                        pass
+
+                chunks: list[bytes] = []
+                total = 0
+                iter_fn = getattr(resp, "iter_content", None)
+                if callable(iter_fn):
+                    for chunk in iter_fn(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                else:
+                    raw_bytes = bytes(getattr(resp, "content", b"") or b"")
+                    if len(raw_bytes) > max_bytes:
+                        return None
+
+                ct = str(headers.get("Content-Type") or headers.get("content-type") or "")
+                return normalize_avatar_bytes(raw_bytes, content_type=ct)
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+        return None
+    except Exception as exc:
+        log.debug("fetch_avatar_image error: %s", exc)
+        return None
+    finally:
+        if own_session is not None:
+            try:
+                own_session.close()
+            except Exception:
+                pass
+
+
 class StarvellWeb:
     """Клиент веб-API Starvell через браузерные куки session + sid."""
 
@@ -597,9 +1001,10 @@ class StarvellWeb:
             "Referer": BASE_URL + "/account/lots",
             "Accept": "application/json, text/plain, */*",
         })
-        self.http.cookies.set("session", self.session_cookie, domain="starvell.com")
-        self.http.cookies.set("sid", self.sid_cookie, domain="starvell.com")
+        self.http.cookies.set("session", self.session_cookie, domain="starvell.com", secure=True)
+        self.http.cookies.set("sid", self.sid_cookie, domain="starvell.com", secure=True)
         self._lock = threading.Lock()
+        self._http_lock = threading.RLock()
         self._category_cache: dict[int, tuple[float, dict[str, Any]]] = {}
         self._category_not_found: dict[int, float] = {}
         self._games_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -609,10 +1014,19 @@ class StarvellWeb:
         with _PRICE_DECIMALS_LOCK:
             self._category_price_max_decimals: dict[int, int] = dict(CATEGORY_PRICE_MAX_DECIMALS)
 
+    def _http_get(self, url: str, **kwargs: Any) -> requests.Response:
+        with self._http_lock:
+            return self.http.get(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
+        with self._http_lock:
+            return self.http.post(url, **kwargs)
+
     def close(self) -> None:
         """Закрывает HTTP-сессию и освобождает пул соединений."""
         try:
-            self.http.close()
+            with self._http_lock:
+                self.http.close()
         except Exception:
             pass
 
@@ -710,10 +1124,11 @@ class StarvellWeb:
             return r
         raise StarvellWebError("HTTP 429: превышен лимит запросов Starvell", status=429)
 
-    def _next_data(self, path: str) -> dict[str, Any]:
+    def _next_data(self, path: str, *, max_retries: int = 3) -> dict[str, Any]:
         req_timeout = self._request_timeout()
         r = self._request_with_retry(
-            lambda: self.http.get(self.base_url + path, timeout=req_timeout),
+            lambda: self._http_get(self.base_url + path, timeout=req_timeout),
+            max_retries=max_retries,
             retry_transient=True,
         )
         if r.status_code in (401, 403):
@@ -784,7 +1199,7 @@ class StarvellWeb:
             post_kwargs["json"] = body if body is not None else {}
         is_non_idempotent = endpoint == "/offers/create" or endpoint.endswith("/delete")
         r = self._request_with_retry(
-            lambda: self.http.post(
+            lambda: self._http_post(
                 self.api_base + endpoint,
                 **post_kwargs,
             ),
@@ -829,6 +1244,52 @@ class StarvellWeb:
                 code=StarvellErrorCode.AUTH_EXPIRED,
             )
         return user
+
+    def get_wallet_holds(self) -> dict[str, Any]:
+        """Загружает GET /wallet и возвращает распарсенное расписание разморозки холда.
+
+        Raises:
+            StarvellWebError(code=AUTH_EXPIRED, status=401): при редиректе на /login, HTTP 401/403
+                или отсутствии авторизованного пользователя/транзакций.
+            StarvellWebError(code=TRANSIENT): при сетевой ошибке, 429/5xx, отсутствии __NEXT_DATA__
+                или невалидном JSON/схеме.
+        """
+        pp = self._next_data("/wallet", max_retries=1)
+        if "user" in pp and pp.get("user") is None:
+            raise StarvellWebError(
+                "Сессия Starvell истекла",
+                status=401,
+                code=StarvellErrorCode.AUTH_EXPIRED,
+            )
+        if "transactions" not in pp or pp.get("transactions") is None:
+            if pp.get("user") is None:
+                raise StarvellWebError(
+                    "Сессия Starvell истекла",
+                    status=401,
+                    code=StarvellErrorCode.AUTH_EXPIRED,
+                )
+            raise StarvellWebError(
+                "Отсутствует поле transactions на /wallet",
+                status=200,
+                code=StarvellErrorCode.TRANSIENT,
+            )
+        return parse_wallet_holds(pp)
+
+    def get_avatar_url(self, user: dict[str, Any] | None = None) -> str:
+        profile = user if isinstance(user, dict) else self.me()
+        return extract_avatar_url(profile)
+
+    def fetch_avatar(
+        self,
+        raw_avatar: Any,
+        *,
+        timeout: tuple[float, float] = (5.0, 10.0),
+    ) -> bytes | None:
+        url = resolve_avatar_url(raw_avatar)
+        if not url:
+            return None
+        with self._http_lock:
+            return fetch_avatar_image(url, session=self.http, timeout=timeout)
 
     def get_offer(self, public_id: str) -> dict[str, Any]:
         pid = _validate_public_id(public_id)
@@ -1423,13 +1884,26 @@ class StarvellWeb:
             safe_name = "image.png" if ct == "image/png" else "image.jpg"
         req_timeout = self._request_timeout()
         r = self._request_with_retry(
-            lambda: self.http.post(
+            lambda: self._http_post(
                 f"{self.api_base}/images/upload",
                 files={"file": (safe_name, raw_bytes, ct)},
                 timeout=req_timeout,
             ),
             retry_transient=False,
         )
+        final_url = str(getattr(r, "url", "") or "")
+        if _is_login_redirect_url(final_url):
+            raise StarvellWebError(
+                "Сессия Starvell истекла",
+                status=401,
+                code=StarvellErrorCode.AUTH_EXPIRED,
+            )
+        if r.status_code in (401, 403):
+            raise StarvellWebError(
+                f"POST /images/upload -> HTTP {r.status_code}",
+                status=r.status_code,
+                code=StarvellErrorCode.AUTH_EXPIRED,
+            )
         try:
             res = r.json()
         except Exception:

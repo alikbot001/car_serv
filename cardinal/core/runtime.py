@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import traceback
-from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, wait as futures_wait
 from pathlib import Path
 from typing import Any, Callable
 
@@ -21,7 +21,13 @@ import requests
 from cardinal.api.bindings import Store
 from cardinal.api.commission import CommissionManager
 from cardinal.api.seller_api import SellerAPI, SellerApiError, kopeks_to_rub, rub_str, rub_to_kopeks
-from cardinal.api.web_client import StarvellWeb, StarvellWebError
+from cardinal.api.web_client import (
+    StarvellWeb,
+    StarvellWebError,
+    extract_avatar_url,
+    fetch_avatar_image,
+    resolve_avatar_url,
+)
 from cardinal.core.compat import (
     Category,
     ChatShortcut,
@@ -39,6 +45,7 @@ from cardinal.core.compat import (
     message_from_api,
     order_from_api,
 )
+from cardinal.core.errors import StarvellErrorCode
 from cardinal.core.features import FeatureEngine
 from cardinal.core.paths import APP_VERSION, PLUGINS_DIR, RUNTIME_DB_PATH
 from cardinal.tg_ui.controller import StarvellTGControl
@@ -68,6 +75,8 @@ _WEB_RICH_UPDATE_KEYS = (
     "instantDelivery",
 )
 _RETRYABLE_STARTUP_STATUSES = frozenset({429, 500, 502, 503, 504})
+HOLD_SCHEDULE_CACHE_TTL = 60.0
+HOLD_SCHEDULE_ERROR_TTL = 15.0
 
 
 def restart_current_process() -> None:
@@ -456,9 +465,12 @@ class PluginHost:
         self._exec_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._pending_futures: set[Future] = set()
+        self._shutdown: bool = False
 
-    def _get_executor(self) -> ThreadPoolExecutor:
+    def _get_executor(self) -> ThreadPoolExecutor | None:
         with self._exec_lock:
+            if self._shutdown:
+                return None
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-dispatch")
             return self._executor
@@ -469,6 +481,8 @@ class PluginHost:
 
     def _submit_async(self, module: Any, fn: Any, *args) -> None:
         with self._exec_lock:
+            if self._shutdown:
+                return
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-dispatch")
             fut = self._executor.submit(self._safe, module, fn, self.cardinal, *args)
@@ -477,6 +491,7 @@ class PluginHost:
 
     def shutdown(self, timeout: float = 4.0) -> None:
         with self._exec_lock:
+            self._shutdown = True
             ex = self._executor
             self._executor = None
             pending = list(self._pending_futures)
@@ -665,11 +680,18 @@ class StarvellCardinal:
         self._cache_lock = threading.Lock()
         self._cred_lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._stop_lock = threading.RLock()
         self._stopped = False
         self.last_poll_ms: float = 0.0
         self._balance_cache: tuple[float, dict] | None = None
         self._rate_cache: dict[str, tuple[float, dict]] = {}
         self._chats_cache: tuple[float, list] | None = None
+        self._orders_sync_lock = threading.Lock()
+        self._orders_sync_ts: float = 0.0
+        self._orders_sync_summary: dict[str, int] = {"synced": 0, "pages": 0, "error": 0}
+        self._profile_summary_cache: tuple[float, dict[str, Any]] | None = None
+        self._avatar_cache: tuple[float, str, bytes | None] | None = None
+        self._hold_schedule_cache: tuple[float, float, dict[str, Any]] | None = None
 
         self.api = SellerAPI(api_key)
         try:
@@ -703,6 +725,7 @@ class StarvellCardinal:
             self.api.close()
             raise
 
+        self.me: dict[str, Any] = dict(me)
         self.public_id: str = me["publicId"]
         self.username: str = me["username"]
         self.web: StarvellWeb | None = None
@@ -826,6 +849,472 @@ class StarvellCardinal:
             self._rate_cache[kind] = (time.monotonic(), dict(data))
         return data
 
+    def _record_order_meta(self, order: Order, fallback_status: str = "CREATED") -> None:
+        oid = str(getattr(order, "id", "") or "").strip()
+        if not oid:
+            return
+        created_ts = int(getattr(order, "created_ts", 0) or 0)
+        try:
+            self.store.order_short_id(
+                oid,
+                buyer_id=str(getattr(order, "buyer_id", "") or ""),
+                buyer_username=str(getattr(order, "buyer_username", "") or ""),
+                chat_id=str(getattr(order, "chat_id", "") or ""),
+                title=str(getattr(order, "title", "") or getattr(order, "description", "") or ""),
+                amount=int(getattr(order, "amount", 1) or 1),
+                price=float(getattr(order, "price", 0.0) or 0.0),
+                display_id=str(getattr(order, "short_id", "") or oid),
+                status=str(getattr(order, "status", "") or fallback_status or "CREATED"),
+                created_ts=created_ts if created_ts > 0 else None,
+                overwrite_created_ts=bool(created_ts > 0),
+            )
+        except Exception as exc:
+            log.debug("не удалось записать заказ %s в order_short_ids: %s", oid, exc)
+
+    def sync_orders_history(
+        self,
+        *,
+        max_pages: int = 5,
+        page_size: int = 100,
+        ttl: float = 120.0,
+        force: bool = False,
+        stop_before_ts: int | None = None,
+    ) -> dict[str, int]:
+        """Синхронизирует историю заказов из SellerAPI в order_short_ids без дублирования BIND_TO_NEW_ORDER."""
+        lock = getattr(self, "_orders_sync_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._orders_sync_lock = lock
+
+        with lock:
+            now = time.monotonic()
+            last_ts = float(getattr(self, "_orders_sync_ts", 0.0) or 0.0)
+            if not force and last_ts > 0.0 and (now - last_ts) < ttl:
+                return dict(getattr(self, "_orders_sync_summary", {"synced": 0, "pages": 0, "error": 0}))
+
+            synced = 0
+            pages = 0
+            offset = 0
+            step = max(1, min(int(page_size or 100), 100))
+            limit_pages = max(1, int(max_pages or 1))
+            had_error = 0
+
+            try:
+                for _ in range(limit_pages):
+                    page = self.api.orders_list(limit=step, offset=offset)
+                    batch = (page or {}).get("data") or []
+                    pages += 1
+                    if not batch:
+                        break
+                    page_all_older = stop_before_ts is not None
+                    page_has_ts = False
+                    for item in batch:
+                        if not isinstance(item, dict):
+                            continue
+                        oid = str(item.get("id") or "").strip()
+                        if not oid:
+                            continue
+                        order = order_from_api(item)
+                        self._record_order_meta(order, fallback_status=order.status or "CREATED")
+                        if self.store.is_order_seen(oid):
+                            old_st = self.store.get_order_status(oid)
+                            if order.status and order.status != old_st:
+                                self.store.update_order_status(oid, order.status)
+                        synced += 1
+                        if stop_before_ts is not None and order.created_ts > 0:
+                            page_has_ts = True
+                            if order.created_ts >= stop_before_ts:
+                                page_all_older = False
+                    if stop_before_ts is not None and page_has_ts and page_all_older:
+                        break
+                    if not (page or {}).get("hasMore"):
+                        break
+                    offset += step
+            except (SellerApiError, requests.RequestException) as exc:
+                had_error = 1
+                log.warning("sync_orders_history ошибка API/сети (synced=%s, pages=%s): %s", synced, pages, exc)
+            except Exception as exc:
+                had_error = 1
+                log.warning("sync_orders_history ошибка (synced=%s, pages=%s): %s", synced, pages, exc)
+
+            summary = {"synced": synced, "pages": pages, "error": had_error}
+            if had_error == 0 or synced > 0:
+                self._orders_sync_ts = time.monotonic()
+                self._orders_sync_summary = dict(summary)
+            return summary
+
+    def get_profile_summary(self, *, ttl: float = 120.0, force: bool = False) -> dict[str, Any]:
+        """Агрегирует данные профиля Starvell (аккаунт, отзывы, заказы, баланс, курс, аватар) с TTL-кешем."""
+        now = time.monotonic()
+        prev_summary: dict[str, Any] | None = None
+        with self._cache_lock:
+            cached = getattr(self, "_profile_summary_cache", None)
+            if cached is not None:
+                prev_summary = dict(cached[1])
+                if not force and (now - cached[0]) < ttl:
+                    return dict(cached[1])
+
+        me_data: dict[str, Any] = dict(getattr(self, "me", None) or {})
+        if force or not me_data:
+            try:
+                fresh_me = self.api.me()
+                if isinstance(fresh_me, dict) and fresh_me:
+                    me_data = dict(fresh_me)
+                    self.me = dict(fresh_me)
+            except Exception as exc:
+                log.debug("get_profile_summary api.me() err: %s", exc)
+
+        web_user: dict[str, Any] | None = None
+        if self.web is not None:
+            try:
+                wu = self.web.me()
+                if isinstance(wu, dict):
+                    web_user = wu
+            except Exception as exc:
+                log.debug("get_profile_summary web.me() err: %s", exc)
+
+        username = str(
+            me_data.get("username")
+            or (web_user or {}).get("username")
+            or getattr(self, "username", "")
+            or ""
+        )
+        public_id = str(
+            me_data.get("publicId")
+            or (web_user or {}).get("publicId")
+            or getattr(self, "public_id", "")
+            or ""
+        )
+        avatar_url = extract_avatar_url(web_user, me_data)
+
+        # Reviews count & average rating: check web_user / me_data first, fallback/verify via SellerAPI.reviews_list
+        def _extract_reviews_meta(src: dict[str, Any] | None) -> tuple[int | None, float | None]:
+            if not isinstance(src, dict):
+                return None, None
+            rc: int | None = None
+            for k in ("reviewsCount", "reviewCount", "totalReviews"):
+                v = src.get(k)
+                if v is not None and not isinstance(v, bool):
+                    try:
+                        rc = max(0, int(v))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            rt: float | None = None
+            for k in ("rating", "averageRating", "avgRating"):
+                v = src.get(k)
+                if v is not None and not isinstance(v, bool):
+                    try:
+                        val = float(v)
+                        if val > 0:
+                            rt = round(val, 2)
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            return rc, rt
+
+        w_rc, w_rt = _extract_reviews_meta(web_user)
+        m_rc, m_rt = _extract_reviews_meta(me_data)
+        reviews_count: int | None = w_rc if w_rc is not None else m_rc
+        rating: float | None = w_rt if w_rt is not None else m_rt
+        reviews_truncated = False
+
+        if reviews_count is None or (reviews_count > 0 and rating is None):
+            try:
+                rev_offset = 0
+                rev_count_acc = 0
+                rating_sum = 0.0
+                rated_cnt = 0
+                rev_max_pages = 20
+                rev_total_hint: int | None = None
+                for page_idx in range(rev_max_pages):
+                    rev_page = self.api.reviews_list(limit=30, offset=rev_offset)
+                    if not isinstance(rev_page, dict):
+                        break
+                    if page_idx == 0:
+                        for tk in ("total", "count", "totalCount"):
+                            tv = rev_page.get(tk)
+                            if tv is not None and not isinstance(tv, bool):
+                                try:
+                                    rev_total_hint = max(0, int(tv))
+                                    break
+                                except (TypeError, ValueError):
+                                    pass
+                        if rev_total_hint is not None and rating is not None:
+                            reviews_count = rev_total_hint
+                            break
+                    batch = rev_page.get("data") or []
+                    for r in batch:
+                        if not isinstance(r, dict):
+                            continue
+                        rev_count_acc += 1
+                        rv = r.get("rating") if r.get("rating") is not None else r.get("stars")
+                        if rv is not None and not isinstance(rv, bool):
+                            try:
+                                rval = float(rv)
+                                if rval > 0:
+                                    rating_sum += rval
+                                    rated_cnt += 1
+                            except (TypeError, ValueError):
+                                pass
+                    has_more = bool(rev_page.get("hasMore"))
+                    if not has_more or not batch:
+                        break
+                    if page_idx == rev_max_pages - 1 and has_more:
+                        reviews_truncated = True
+                        break
+                    rev_offset += len(batch)
+                if reviews_count is None:
+                    reviews_count = rev_total_hint if rev_total_hint is not None else rev_count_acc
+                if rating is None and rated_cnt > 0:
+                    rating = round(rating_sum / rated_cnt, 2)
+            except Exception as exc:
+                log.debug("get_profile_summary reviews_list err: %s", exc)
+                if reviews_count is None and prev_summary is not None:
+                    reviews_count = prev_summary.get("reviews_count")
+                    rating = prev_summary.get("rating")
+                    reviews_truncated = bool(prev_summary.get("reviews_truncated", False))
+
+        # All-time completed orders count via paginated SellerAPI.orders_list (max 50 pages = 5,000 orders)
+        completed_orders_total: int | None = 0
+        orders_truncated = False
+        ord_offset = 0
+        ord_pages = 0
+        ord_max_pages = 50
+        try:
+            for page_idx in range(ord_max_pages):
+                ord_page = self.api.orders_list(limit=100, offset=ord_offset)
+                if not isinstance(ord_page, dict):
+                    break
+                batch = ord_page.get("data") or []
+                ord_pages += 1
+                for item in batch:
+                    if isinstance(item, dict) and str(item.get("status") or "").upper() == "COMPLETED":
+                        completed_orders_total += 1
+                has_more = bool(ord_page.get("hasMore"))
+                if not has_more or not batch:
+                    break
+                if page_idx == ord_max_pages - 1 and has_more:
+                    orders_truncated = True
+                    break
+                ord_offset += 100
+        except Exception as exc:
+            log.warning("get_profile_summary orders_list err (pages=%s): %s", ord_pages, exc)
+            if prev_summary is not None and prev_summary.get("completed_orders_total") is not None:
+                completed_orders_total = prev_summary.get("completed_orders_total")
+                orders_truncated = bool(prev_summary.get("orders_truncated", False))
+            elif ord_pages > 0:
+                orders_truncated = True
+            else:
+                completed_orders_total = None
+
+        # Balances (raw kopeks)
+        rub_kopeks: int | None = None
+        held_kopeks: int | None = None
+        withdrawable_kopeks: int | None = None
+        try:
+            bal = self.get_balance_cached(ttl=60.0, force=force)
+            if isinstance(bal, dict):
+                if bal.get("rubBalance") is not None:
+                    rub_kopeks = int(bal["rubBalance"])
+                if bal.get("heldRubBalance") is not None:
+                    held_kopeks = int(bal["heldRubBalance"])
+                if bal.get("withdrawableRubBalance") is not None:
+                    withdrawable_kopeks = int(bal["withdrawableRubBalance"])
+        except Exception as exc:
+            log.debug("get_profile_summary balance err: %s", exc)
+
+        # Exchange rate USDT/RUB
+        usdt_rub_rate: float | str | None = None
+        try:
+            ex = self.get_exchange_rate_cached(kind="usdt-rub-payout", ttl=300.0, force=force)
+            if isinstance(ex, dict):
+                for rk in ("course", "rate", "value", "price", "buyRate", "sellRate", "usdtRub"):
+                    if ex.get(rk) is not None:
+                        usdt_rub_rate = ex[rk]
+                        break
+        except Exception as exc:
+            log.debug("get_profile_summary exchange_rate err: %s", exc)
+
+        hold_schedule: dict[str, Any] | None = None
+        get_holds = getattr(self, "get_hold_schedule", None)
+        if callable(get_holds):
+            try:
+                hs = get_holds(ttl=min(ttl, HOLD_SCHEDULE_CACHE_TTL), force=force)
+                if isinstance(hs, dict) and "available" in hs:
+                    hold_schedule = hs
+            except Exception as exc:
+                log.debug("get_profile_summary hold_schedule err: %s", exc)
+
+        fetched_at = time.monotonic()
+        summary: dict[str, Any] = {
+            "username": username,
+            "public_id": public_id,
+            "rating": rating,
+            "reviews_count": reviews_count,
+            "reviews_truncated": reviews_truncated,
+            "completed_orders_total": completed_orders_total,
+            "orders_truncated": orders_truncated,
+            "avatar_url": avatar_url,
+            "rub_kopeks": rub_kopeks,
+            "held_kopeks": held_kopeks,
+            "withdrawable_kopeks": withdrawable_kopeks,
+            "usdt_rub_rate": usdt_rub_rate,
+            "hold_schedule": hold_schedule,
+            "fetched_at": fetched_at,
+        }
+        with self._cache_lock:
+            self._profile_summary_cache = (fetched_at, dict(summary))
+        return summary
+
+    def get_hold_schedule(
+        self,
+        *,
+        ttl: float = HOLD_SCHEDULE_CACHE_TTL,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Возвращает расписание разморозки холда с TTL-кешем и безопасной деградацией (никогда не бросает исключений)."""
+        def _copy_schedule(payload: dict[str, Any]) -> dict[str, Any]:
+            out = dict(payload)
+            raw_items = out.get("items")
+            out["items"] = [
+                dict(it) if isinstance(it, dict) else it
+                for it in raw_items
+            ] if isinstance(raw_items, list) else []
+            return out
+
+        def _empty_schedule(source: str, error: str = "") -> dict[str, Any]:
+            return {
+                "available": False,
+                "source": source,
+                "server_now_ts": time.time(),
+                "clock_offset_sec": 0.0,
+                "items": [],
+                "count": 0,
+                "total_kopeks": 0,
+                "total_rub": 0.0,
+                "next_release_ts": None,
+                "next_release_kopeks": 0,
+                "fetched_at": time.monotonic(),
+                "error": error,
+            }
+
+        web = getattr(self, "web", None)
+        if web is None:
+            return _empty_schedule("unavailable", "")
+
+        now_mono = time.monotonic()
+        cache_lock = getattr(self, "_cache_lock", None)
+        eff_req_ttl = max(0.0, float(ttl))
+        if not force:
+            if cache_lock is not None:
+                with cache_lock:
+                    cached = getattr(self, "_hold_schedule_cache", None)
+            else:
+                cached = getattr(self, "_hold_schedule_cache", None)
+            if cached is not None:
+                cached_ts, stored_ttl, payload = cached
+                if (now_mono - cached_ts) < min(eff_req_ttl, float(stored_ttl)):
+                    return _copy_schedule(payload)
+
+        try:
+            data = web.get_wallet_holds()
+            if not isinstance(data, dict) or "items" not in data:
+                raise StarvellWebError(
+                    "Некорректный формат ответа get_wallet_holds",
+                    code=StarvellErrorCode.TRANSIENT,
+                )
+            result = _copy_schedule(data)
+            result["available"] = bool(result.get("available", True))
+            result.setdefault("source", "web_wallet")
+            result["fetched_at"] = time.monotonic()
+            result.setdefault("error", "")
+            if cache_lock is not None:
+                with cache_lock:
+                    self._hold_schedule_cache = (result["fetched_at"], eff_req_ttl, _copy_schedule(result))
+            else:
+                self._hold_schedule_cache = (result["fetched_at"], eff_req_ttl, _copy_schedule(result))
+            return result
+        except StarvellWebError as exc:
+            is_auth = (
+                getattr(exc, "code", None) == StarvellErrorCode.AUTH_EXPIRED
+                or getattr(exc, "http_status", None) in (401, 403)
+                or getattr(exc, "status", None) in (401, 403)
+            )
+            src = "auth_expired" if is_auth else "error"
+            code_val = getattr(getattr(exc, "code", None), "value", None) or str(getattr(exc, "code", "error"))
+            err_msg = "auth_expired" if is_auth else f"web_error:{code_val}"
+            log.debug("get_hold_schedule StarvellWebError (%s): %s", src, exc)
+            err_res = _empty_schedule(src, err_msg)
+            err_ttl = min(eff_req_ttl, HOLD_SCHEDULE_ERROR_TTL)
+            if cache_lock is not None:
+                with cache_lock:
+                    self._hold_schedule_cache = (err_res["fetched_at"], err_ttl, _copy_schedule(err_res))
+            else:
+                self._hold_schedule_cache = (err_res["fetched_at"], err_ttl, _copy_schedule(err_res))
+            return err_res
+        except Exception as exc:
+            log.debug("get_hold_schedule unexpected error: %s", exc)
+            err_res = _empty_schedule("error", type(exc).__name__)
+            err_ttl = min(eff_req_ttl, HOLD_SCHEDULE_ERROR_TTL)
+            if cache_lock is not None:
+                with cache_lock:
+                    self._hold_schedule_cache = (err_res["fetched_at"], err_ttl, _copy_schedule(err_res))
+            else:
+                self._hold_schedule_cache = (err_res["fetched_at"], err_ttl, _copy_schedule(err_res))
+            return err_res
+
+    def get_profile_avatar(
+        self,
+        *,
+        ttl: float = 300.0,
+        force: bool = False,
+        avatar_url: str | None = None,
+    ) -> bytes | None:
+        """Загружает и кеширует (300с) динамический аватар Starvell с защитой от SSRF."""
+        now = time.monotonic()
+        if not force:
+            with self._cache_lock:
+                cached = getattr(self, "_avatar_cache", None)
+                if cached is not None:
+                    cached_ts, cached_url, cached_bytes = cached
+                    if (now - cached_ts) < ttl and (avatar_url is None or resolve_avatar_url(avatar_url) == cached_url):
+                        return cached_bytes
+
+        url = ""
+        if avatar_url is not None:
+            url = resolve_avatar_url(avatar_url)
+        else:
+            web_user: dict[str, Any] | None = None
+            if self.web is not None:
+                try:
+                    wu = self.web.me()
+                    if isinstance(wu, dict):
+                        web_user = wu
+                except Exception as exc:
+                    log.debug("get_profile_avatar web.me() err: %s", exc)
+            me_data: dict[str, Any] = dict(getattr(self, "me", None) or {})
+            if force or not me_data:
+                try:
+                    fresh_me = self.api.me()
+                    if isinstance(fresh_me, dict) and fresh_me:
+                        me_data = dict(fresh_me)
+                        self.me = dict(fresh_me)
+                except Exception as exc:
+                    log.debug("get_profile_avatar api.me() err: %s", exc)
+            url = extract_avatar_url(web_user, me_data)
+
+        if not url:
+            with self._cache_lock:
+                self._avatar_cache = (time.monotonic(), "", None)
+            return None
+
+        web_sess = getattr(self.web, "http", None) if self.web is not None else None
+        img_bytes = fetch_avatar_image(url, session=web_sess, timeout=(5.0, 10.0))
+        with self._cache_lock:
+            self._avatar_cache = (time.monotonic(), url, img_bytes)
+        return img_bytes
+
     def reload_credentials(
         self,
         api_key: str | None = None,
@@ -899,6 +1388,11 @@ class StarvellCardinal:
                     self._chats_cache = None
                     self.account._last_sync_offers = []
                     self.account._last_sync_ts = 0.0
+                    self._profile_summary_cache = None
+                    self._avatar_cache = None
+                    self._hold_schedule_cache = None
+                if isinstance(new_me, dict):
+                    self.me = dict(new_me)
                 result["api_updated"] = True
                 result["username"] = self.username
                 result["public_id"] = self.public_id
@@ -913,6 +1407,9 @@ class StarvellCardinal:
                     self.account._categories_ts = 0.0
                     self.account._last_sync_ts = 0.0
                     self.account._last_sync_offers = []
+                    self._profile_summary_cache = None
+                    self._avatar_cache = None
+                    self._hold_schedule_cache = None
                 result["web_updated"] = True
                 result["web_user"] = web_user
 
@@ -1171,6 +1668,8 @@ class StarvellCardinal:
     def start(self, interval: float = 10.0, once: bool = False) -> None:
         self._stop_event.clear()
         self._stopped = False
+        if hasattr(self.host, "_shutdown"):
+            self.host._shutdown = False
         self.host.async_dispatch = not once
         self.tg_ui = StarvellTGControl(self)
         if self.telegram.enabled:
@@ -1193,9 +1692,16 @@ class StarvellCardinal:
         Runtime(self, self.host, interval).run(once=once)
 
     def stop(self) -> None:
-        if self._stopped:
-            return
-        self._stopped = True
+        stop_lock = getattr(self, "_stop_lock", None)
+        if stop_lock is not None:
+            with stop_lock:
+                if self._stopped:
+                    return
+                self._stopped = True
+        else:
+            if self._stopped:
+                return
+            self._stopped = True
         self._stop_event.set()
 
         for fn in list(self.stop_handlers):
@@ -1250,6 +1756,35 @@ class Runtime:
         self.host = host
         self.interval = max(1.0, float(interval))
         self._stop_event = getattr(cardinal, "_stop_event", threading.Event())
+        self._feature_exec_lock = threading.Lock()
+        self._feature_executor: ThreadPoolExecutor | None = None
+        self._feature_timeout: float = 15.0
+
+    def _run_feature_bounded(self, label: str, fn: Callable[[], Any], *, timeout: float | None = None) -> tuple[bool, Any]:
+        """Выполняет обработчик CoreFeatures с ограничением времени, чтобы не блокировать опрос."""
+        if not getattr(self.host, "async_dispatch", True):
+            return True, fn()
+        wait_sec = self._feature_timeout if timeout is None else max(0.1, float(timeout))
+        with self._feature_exec_lock:
+            if self._feature_executor is None:
+                self._feature_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sv-features")
+            ex = self._feature_executor
+        fut = ex.submit(fn)
+        try:
+            return True, fut.result(timeout=wait_sec)
+        except FuturesTimeoutError:
+            log.warning("%s превысил таймаут %.1fs — продолжаем цикл опроса", label, wait_sec)
+            return False, None
+
+    def _shutdown_feature_executor(self) -> None:
+        with self._feature_exec_lock:
+            ex = self._feature_executor
+            self._feature_executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     def warmup(self) -> bool:
         if self.cardinal.store.get("warmup_done") == "1":
@@ -1258,23 +1793,33 @@ class Runtime:
         # 1. Paginate all pre-existing orders so none are replayed
         total_orders = 0
         offset = 0
-        while offset <= 2000:
-            page = self.cardinal.api.orders_list(limit=100, offset=offset)
-            orders = page.get("data") or []
-            for item in orders:
-                oid = item.get("id")
-                if oid:
-                    self.cardinal.store.mark_order_seen(oid, status=str(item.get("status") or "CREATED"))
-                    total_orders += 1
-            if not page.get("hasMore") or not orders:
-                break
-            offset += 100
+        try:
+            while offset <= 2000:
+                page = self.cardinal.api.orders_list(limit=100, offset=offset)
+                orders = page.get("data") or []
+                for item in orders:
+                    oid = item.get("id")
+                    if oid:
+                        self.cardinal.store.mark_order_seen(oid, status=str(item.get("status") or "CREATED"))
+                        if hasattr(self.cardinal, "_record_order_meta"):
+                            self.cardinal._record_order_meta(order_from_api(item))
+                        total_orders += 1
+                if not page.get("hasMore") or not orders:
+                    break
+                offset += 100
+        except Exception as exc:
+            log.warning("прогрев заказов пропущен из-за ошибки API/сети: %s", exc)
 
         # 2. Persist warmup timestamp before/during chat warmup to prevent historical replay storm
         self.cardinal.store.set("warmup_ts", str(int(time.time())))
 
         # 3. Record all chat watermarks and mark unread messages in chronological (reversed) order
-        for chat in self.cardinal.scan_chats():
+        try:
+            chats = self.cardinal.scan_chats()
+        except Exception as exc:
+            log.warning("прогрев чатов пропущен из-за ошибки API/сети: %s", exc)
+            chats = []
+        for chat in chats:
             if int(chat.get("unreadMessageCount") or 0) <= 0:
                 continue
             try:
@@ -1347,6 +1892,8 @@ class Runtime:
                     self.cardinal.store.update_order_status(oid, status)
                     order = order_from_api(item)
                     order.chat_id = self.cardinal.find_chat_by_buyer(order.buyer_id)
+                    if hasattr(self.cardinal, "_record_order_meta"):
+                        self.cardinal._record_order_meta(order, fallback_status=status)
                     log.info("статус заказа %s изменён: %s -> %s", oid, old_status, status)
                     self.host.dispatch(
                         "BIND_TO_ORDER_STATUS_CHANGED",
@@ -1355,6 +1902,8 @@ class Runtime:
                 continue
 
             if status != "CREATED":
+                if hasattr(self.cardinal, "_record_order_meta"):
+                    self.cardinal._record_order_meta(order_from_api(item), fallback_status=status or "UNKNOWN")
                 self.cardinal.store.mark_order_seen(oid, status=status or "UNKNOWN")
                 continue
 
@@ -1369,29 +1918,33 @@ class Runtime:
             if not self.cardinal.store.mark_order_seen(oid, status=final_status):
                 continue
             if final_status != "CREATED":
+                if hasattr(self.cardinal, "_record_order_meta"):
+                    self.cardinal._record_order_meta(order_from_api(item, full), fallback_status=final_status)
                 log.info("заказ %s уже в статусе %s до обработки — пропускаем BIND_TO_NEW_ORDER", oid, final_status)
                 continue
 
             order = order_from_api(item, full)
             order.chat_id = self.cardinal.find_chat_by_buyer(order.buyer_id)
+            if hasattr(self.cardinal, "_record_order_meta"):
+                self.cardinal._record_order_meta(order, fallback_status=final_status)
             try:
-                self.cardinal.store.order_short_id(
-                    str(order.id),
-                    buyer_id=str(getattr(order, "buyer_id", "") or ""),
-                    buyer_username=str(getattr(order, "buyer_username", "") or ""),
-                    chat_id=str(getattr(order, "chat_id", "") or ""),
-                    title=str(getattr(order, "title", "") or getattr(order, "description", "") or ""),
-                    amount=int(getattr(order, "amount", 1) or 1),
-                    price=float(getattr(order, "price", 0.0) or 0.0),
-                    display_id=str(getattr(order, "short_id", "") or order.id),
-                    status=order.status or final_status,
-                )
+                is_bl_fn = getattr(self.cardinal.store, "is_blacklisted", None)
+                if callable(is_bl_fn):
+                    order.is_blacklisted = bool(
+                        is_bl_fn(
+                            str(getattr(order, "buyer_id", "") or "").strip(),
+                            str(getattr(order, "buyer_username", "") or ""),
+                        )
+                    )
             except Exception as exc:
-                log.debug("не удалось записать заказ %s в order_short_ids: %s", order.id, exc)
+                log.debug("pre-dispatch blacklist check(%s) error: %s", order.id, exc)
             log.info("новый заказ %s (%s x%s, %s ₽)", order.id, order.title, order.amount, order.price)
             dispatched += self.host.dispatch("BIND_TO_NEW_ORDER", NewOrderEvent(order))
             try:
-                self.cardinal.features.handle_order(order)
+                self._run_feature_bounded(
+                    f"features.handle_order({order.id})",
+                    lambda _o=order: self.cardinal.features.handle_order(_o),
+                )
             except Exception as exc:
                 log.error("features.handle_order(%s) error: %s", order.id, exc)
                 self.cardinal.features.notify_error("features.order", exc)
@@ -1577,7 +2130,10 @@ class Runtime:
                 log.info("сообщение в %s от %s: %s", cid, message.author or message.author_id, message.text[:60])
                 dispatched += self.host.dispatch("BIND_TO_NEW_MESSAGE", NewMessageEvent(message))
                 try:
-                    self.cardinal.features.handle_message(message, chat=chat)
+                    self._run_feature_bounded(
+                        f"features.handle_message({cid})",
+                        lambda _m=message, _c=chat: self.cardinal.features.handle_message(_m, chat=_c),
+                    )
                 except Exception as exc:
                     log.error("features.handle_message(%s) error: %s", cid, exc)
                     self.cardinal.features.notify_error("features.message", exc)
@@ -1606,7 +2162,12 @@ class Runtime:
             if not rid or self.cardinal.store.is_review_seen(rid):
                 continue
             try:
-                ok = self.cardinal.features.handle_review(raw)
+                completed, ok = self._run_feature_bounded(
+                    f"features.handle_review({rid})",
+                    lambda _r=raw: self.cardinal.features.handle_review(_r),
+                )
+                if not completed:
+                    continue
             except Exception as exc:
                 log.error("features.handle_review(%s) error: %s", rid, exc)
                 self.cardinal.features.notify_error("features.review", exc)
@@ -1628,7 +2189,20 @@ class Runtime:
 
     def run(self, once: bool = False) -> None:
         try:
-            self.warmup()
+            try:
+                warmed = self.warmup()
+            except Exception as exc:
+                log.warning("стартовый прогрев пропущен из-за ошибки: %s", exc)
+                warmed = False
+            if not warmed and hasattr(self.cardinal, "sync_orders_history"):
+                try:
+                    self.cardinal.sync_orders_history(
+                        max_pages=3,
+                        force=True,
+                        stop_before_ts=int(time.time()) - 8 * 86400,
+                    )
+                except Exception as exc:
+                    log.warning("стартовая синхронизация заказов пропущена: %s", exc)
             while not self._stop_event.is_set():
                 try:
                     orders, messages = self.poll_once()
@@ -1643,4 +2217,5 @@ class Runtime:
                     return
                 self._stop_event.wait(self.interval)
         finally:
+            self._shutdown_feature_executor()
             self.cardinal.stop()

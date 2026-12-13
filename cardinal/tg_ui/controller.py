@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from cardinal.core import updater as starvell_updater
 from cardinal.core.compat import DummyBot
+from cardinal.api.web_client import _is_login_redirect_url
 from cardinal.core.errors import format_user_error
 from cardinal.core.paths import (
     ENV_PATH,
@@ -297,11 +298,12 @@ class StarvellTGControl(
         try:
             return self.bot.send_message(chat_id, safe_text, reply_markup=reply_markup, parse_mode="HTML")
         except Exception as exc:
-            if reply_markup is not None and starvell_ui_kit._is_style_rejection(str(exc).lower()):
+            err_low = str(exc).lower()
+            if reply_markup is not None and starvell_ui_kit._is_style_rejection(err_low):
                 return self.bot.send_message(
                     chat_id,
                     safe_text,
-                    reply_markup=strip_markup_styles(reply_markup),
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
                     parse_mode="HTML",
                 )
             raise
@@ -315,11 +317,12 @@ class StarvellTGControl(
                 return self.bot.reply_to(msg, safe_text, reply_markup=reply_markup, parse_mode="HTML")
             return self.bot.reply_to(msg, safe_text, parse_mode="HTML")
         except Exception as exc:
-            if reply_markup is not None and starvell_ui_kit._is_style_rejection(str(exc).lower()):
+            err_low = str(exc).lower()
+            if reply_markup is not None and starvell_ui_kit._is_style_rejection(err_low):
                 return self.bot.reply_to(
                     msg,
                     safe_text,
-                    reply_markup=strip_markup_styles(reply_markup),
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
                     parse_mode="HTML",
                 )
             raise
@@ -597,7 +600,7 @@ class StarvellTGControl(
                 return self.chat_view_text_and_kb(sid)
             except ValueError:
                 return self.chats_text_and_kb(self._chats_page, refresh=False)
-        if name == "sys":
+        if name in ("sys", "profile"):
             return self.sys_text_and_kb(refresh=False)
         if name == "help":
             return self.help_text_and_kb()
@@ -786,11 +789,12 @@ class StarvellTGControl(
 
             cmds = [
                 BotCommand("menu", "Панель управления Starvell Cardinal"),
+                BotCommand("profile", "Профиль, баланс и статистика аккаунта"),
                 BotCommand("help", "Справка по разделам и плагинам"),
                 BotCommand("cancel", "Отменить текущий ввод"),
                 BotCommand("restart", "Перезапустить бота"),
             ]
-            seen = {"menu", "help", "cancel", "restart"}
+            seen = {"menu", "profile", "help", "cancel", "restart"}
             hidden = {
                 str(h or "").lstrip("/").strip().lower()
                 for h in (getattr(self.tg, "hidden_commands", None) or ())
@@ -845,8 +849,15 @@ class StarvellTGControl(
                     last_on = _safe_int(self.store.get("last_online_ts"), 0)
                     if now - last_on >= 75:
                         try:
-                            resp = self.cardinal.web.http.get("https://starvell.com/account/lots", timeout=15)
-                            if getattr(resp, "status_code", 200) < 400:
+                            web_client = self.cardinal.web
+                            http_lock = getattr(web_client, "_http_lock", None)
+                            if http_lock is not None:
+                                with http_lock:
+                                    resp = web_client.http.get("https://starvell.com/account/lots", timeout=15)
+                            else:
+                                resp = web_client.http.get("https://starvell.com/account/lots", timeout=15)
+                            final_url = str(getattr(resp, "url", "") or "")
+                            if getattr(resp, "status_code", 200) < 400 and not _is_login_redirect_url(final_url):
                                 self.store.set("last_online_ts", str(now))
                         except Exception as exc:
                             log.debug("eternal_online ping: %s", exc)

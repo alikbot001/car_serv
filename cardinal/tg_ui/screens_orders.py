@@ -168,7 +168,7 @@ class OrdersScreensMixin:
         kb.add(_btn("⬅️ К чатам", "sc:chats"))
         return text, kb
 
-    def orders_text_and_kb(self) -> tuple[str, Any]:
+    def orders_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
 
         today_orders = 0
@@ -178,6 +178,17 @@ class OrdersScreensMixin:
         if hasattr(self.store, "order_period_stats"):
             try:
                 today_ts, week_ts = period_cutoffs()
+                sync_fn = getattr(self.cardinal, "sync_orders_history", None)
+                if callable(sync_fn):
+                    try:
+                        sync_fn(
+                            max_pages=3,
+                            ttl=60.0,
+                            force=refresh,
+                            stop_before_ts=week_ts - 86400,
+                        )
+                    except Exception as sync_exc:
+                        log.debug("orders_text_and_kb sync_orders_history err: %s", sync_exc)
                 st = self.store.order_period_stats(today_ts, week_ts) or {}
                 today_orders = int(st.get("today_orders", 0) or 0)
                 week_orders = int(st.get("week_orders", 0) or 0)
@@ -188,12 +199,12 @@ class OrdersScreensMixin:
 
         text = (
             "🛒 <b>Заказы Starvell</b>\n\n"
-            f"Сегодня: <b>{today_orders}</b> · <b>{_fmt_price_rub(today_rev)}</b>\n"
-            f"За 7 дней: <b>{week_orders}</b> · <b>{_fmt_price_rub(week_rev)}</b>"
+            f"<blockquote>• Сегодня: <b>{today_orders}</b> · <b>{_fmt_price_rub(today_rev)}</b>\n"
+            f"• За 7 дней: <b>{week_orders}</b> · <b>{_fmt_price_rub(week_rev)}</b></blockquote>"
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
-            _btn("🔄 Обновить", "sc:orders"),
+            _btn("🔄 Обновить", "sc:orders:r"),
             _btn("⬅️ Назад", "sc:main"),
         )
         return text, kb
@@ -248,8 +259,8 @@ class OrdersScreensMixin:
             )
             return True
 
-        if data == "sc:orders":
-            text, kb = self.orders_text_and_kb()
+        if data in ("sc:orders", "sc:orders:r"):
+            text, kb = self.orders_text_and_kb(refresh=(data == "sc:orders:r"))
             today_cnt = 0
             if hasattr(self.store, "order_period_stats"):
                 try:
@@ -327,7 +338,21 @@ class OrdersScreensMixin:
             if not meta or not meta.get("order_id"):
                 self._safe_answer(call.id, "⚠️ Заказ не найден")
                 return True
-            self.cardinal.api.mark_seller_completed(meta["order_id"])
+            try:
+                self.cardinal.api.mark_seller_completed(meta["order_id"])
+            except Exception as exc:
+                log.warning("mark_seller_completed(%s) error: %s", meta["order_id"], exc)
+                self._safe_answer(
+                    call.id,
+                    f"⚠️ Не удалось подтвердить заказ: {_trim_text(format_user_error(exc), 160)}",
+                    show_alert=True,
+                )
+                return True
+            try:
+                if hasattr(self.store, "update_order_status"):
+                    self.store.update_order_status(meta["order_id"], "COMPLETED")
+            except Exception as exc:
+                log.debug("update_order_status(%s) error: %s", meta["order_id"], exc)
             text, kb = self._order_alert_text_and_kb(
                 osid, meta, status_note="✅ <b>Заказ подтверждён продавцом.</b>"
             )
@@ -386,7 +411,40 @@ class OrdersScreensMixin:
             if not meta or not meta.get("order_id"):
                 self._safe_answer(call.id, "⚠️ Заказ не найден")
                 return True
-            self.cardinal.api.refund(meta["order_id"])
+            oid = str(meta["order_id"])
+            try:
+                self.cardinal.api.refund(oid)
+            except Exception as exc:
+                live_st = ""
+                try:
+                    live = self.cardinal.api.order(oid)
+                    if isinstance(live, dict):
+                        live_st = str(live.get("status") or "").strip().upper()
+                except Exception as live_exc:
+                    log.debug("sc:or:ok live order check err (%s): %s", oid, live_exc)
+                if live_st in ("REFUND", "REFUNDED", "CANCELLED", "CANCELED"):
+                    if hasattr(self.store, "update_order_status"):
+                        try:
+                            self.store.update_order_status(oid, live_st)
+                        except Exception as st_exc:
+                            log.debug("sc:or:ok update_order_status err (%s): %s", oid, st_exc)
+                    text, kb = self._order_alert_text_and_kb(
+                        osid,
+                        meta,
+                        status_note="💸 <b>Заказ уже возвращён на Starvell — статус обновлён.</b>",
+                    )
+                    self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+                    return True
+                text, kb = self._order_alert_text_and_kb(osid, meta, status_note="")
+                err_html = f"{text}\n\n⚠️ <b>Не удалось оформить возврат:</b> {_esc(format_user_error(exc))}"
+                self._safe_edit(err_html, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+                return True
+
+            if hasattr(self.store, "update_order_status"):
+                try:
+                    self.store.update_order_status(oid, "REFUND")
+                except Exception as st_exc:
+                    log.debug("sc:or:ok update_order_status err (%s): %s", oid, st_exc)
             text, kb = self._order_alert_text_and_kb(
                 osid, meta, status_note="💸 <b>Возврат по заказу оформлен.</b>"
             )

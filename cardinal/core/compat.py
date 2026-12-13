@@ -7,13 +7,17 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import functools
 import logging
+import math
 import sys
 import threading
 import types
 from dataclasses import dataclass, field
 from typing import Any
+
+from cardinal.api.seller_api import kopeks_to_rub
 
 log = logging.getLogger("starvell.compat")
 
@@ -90,10 +94,14 @@ class Currency:
 class OrderStatuses:
     PAID = "CREATED"
     CLOSED = "COMPLETED"
+    REFUND = "REFUND"
     REFUNDED = "REFUNDED"
     CANCELLED = "CANCELLED"
     CREATED = "CREATED"
     COMPLETED = "COMPLETED"
+
+
+EXCLUDED_REVENUE_STATUSES: tuple[str, ...] = ("REFUND", "REFUNDED", "CANCELLED", "CANCELED")
 
 
 @dataclass
@@ -139,6 +147,7 @@ class Order:
     args: list = field(default_factory=list)
     is_blacklisted: bool = False
     raw: dict = field(default_factory=dict)
+    created_ts: int = 0
 
 
 OrderShortcut = Order
@@ -184,6 +193,29 @@ def offer_title(details: Any) -> str:
     return ""
 
 
+def parse_iso_ts(value: Any) -> int:
+    """Парсит ISO-8601 UTC строку (или epoch) в целые секунды UTC; 0 при ошибке."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        if math.isfinite(value) and value > 0:
+            return int(value)
+        return 0
+    raw = str(value).strip()
+    if not raw:
+        return 0
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = int(dt.timestamp())
+        return ts if ts > 0 else 0
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+
+
 def order_from_api(item: dict, full: dict | None = None) -> Order:
     data = dict(item or {})
     if full:
@@ -198,6 +230,18 @@ def order_from_api(item: dict, full: dict | None = None) -> Order:
     if quantity > 1:
         description = f"{description}, {quantity} шт." if description else f"{quantity} шт."
     html = f'<a href="https://starvell.com/offers/{offer_id}">лот</a>' if offer_id else ""
+    raw_kopeks: int | None = None
+    for price_key in ("basePrice", "price", "totalPrice"):
+        val = data.get(price_key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            raw_kopeks = int(val)
+            break
+        except (TypeError, ValueError):
+            continue
+    price_rub = kopeks_to_rub(raw_kopeks) if raw_kopeks is not None else 0.0
+    created_ts = parse_iso_ts(data.get("createdAt") or data.get("created_at"))
     return Order(
         id=_text(data.get("id")),
         description=description,
@@ -205,7 +249,7 @@ def order_from_api(item: dict, full: dict | None = None) -> Order:
         buyer_username=_text(buyer.get("username")),
         buyer_id=_text(buyer.get("publicId")),
         chat_id=None,
-        price=round(int(data.get("basePrice") or 0) / 100.0, 2),
+        price=price_rub,
         amount=quantity,
         lot_id=offer_id,
         currency="RUB",
@@ -214,6 +258,7 @@ def order_from_api(item: dict, full: dict | None = None) -> Order:
         short_id=short_id,
         args=args,
         raw=data,
+        created_ts=created_ts,
     )
 
 
@@ -407,6 +452,8 @@ def install_stubs() -> None:
                 self.callback_query_handlers: list[Any] = []
 
             def __getattr__(self, name):
+                if isinstance(name, str) and name.endswith("_handler"):
+                    return lambda *a, **k: (lambda fn: fn)
                 return lambda *a, **k: None
 
         tb.TeleBot = TeleBot
@@ -446,6 +493,11 @@ class DummyBot:
         self.callback_query_handlers: list[Any] = []
 
     def __getattr__(self, name):
+        if isinstance(name, str) and name.endswith("_handler"):
+            def _decorator_factory(*args, **kwargs):
+                return lambda fn: fn
+            return _decorator_factory
+
         def _noop(*args, **kwargs):
             return None
         return _noop
@@ -646,3 +698,9 @@ class StarvellTelegram:
                 self.bot.stop_polling()
             except Exception as exc:
                 log.debug("stop_polling error: %s", exc)
+        t = getattr(self, "_polling_thread", None)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=5.0)
+            except Exception as exc:
+                log.debug("stop_polling join error: %s", exc)

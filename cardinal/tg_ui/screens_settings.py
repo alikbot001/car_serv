@@ -13,6 +13,7 @@ from cardinal.tg_ui.kit import (
     STARVELL_VERSION,
     _btn,
     _esc,
+    _redact_secrets,
     _safe_int,
     _trim_text,
 )
@@ -351,9 +352,22 @@ class SettingsScreensMixin:
                         reply_markup=self._cancel_kb("creds"),
                     )
                     return
+                old_api_key = (
+                    getattr(getattr(self.cardinal, "api", None), "api_key", None)
+                    or os.environ.get("STARVELL_API_KEY")
+                    or ""
+                )
                 try:
                     res = self.cardinal.reload_credentials(api_key=raw_key)
-                    update_env_file(self.env_path, {"STARVELL_API_KEY": raw_key})
+                    try:
+                        update_env_file(self.env_path, {"STARVELL_API_KEY": raw_key})
+                    except Exception:
+                        if old_api_key and old_api_key != raw_key:
+                            try:
+                                self.cardinal.reload_credentials(api_key=old_api_key)
+                            except Exception:
+                                pass
+                        raise
                     self._clear_state(msg.chat.id, uid)
                     text, kb = self.creds_text_and_kb()
                     uname = (res or {}).get("username") or getattr(self.cardinal, "username", "") or "—"
@@ -363,10 +377,10 @@ class SettingsScreensMixin:
                         reply_markup=kb,
                     )
                 except Exception as exc:
-                    log.warning("set_api err: %s", exc)
+                    log.warning("set_api err: %s", _redact_secrets(str(exc)))
                     self._safe_send(
                         msg.chat.id,
-                        f"❌ Ключ не прошёл проверку: {_esc(format_user_error(exc))}",
+                        f"❌ Ключ не прошёл проверку: {_esc(_redact_secrets(format_user_error(exc)))}",
                         reply_markup=self._cancel_kb("creds"),
                     )
 
@@ -391,10 +405,10 @@ class SettingsScreensMixin:
                         raw_text = raw_bytes.decode("utf-8", errors="ignore")
                     except Exception as exc:
                         self._safe_delete(msg.chat.id, msg.message_id)
-                        log.warning("set_cookies file read err: %s", exc)
+                        log.warning("set_cookies file read err: %s", _redact_secrets(str(exc)))
                         self._safe_send(
                             msg.chat.id,
-                            f"❌ Не удалось прочитать файл: {_esc(format_user_error(exc))}",
+                            f"❌ Не удалось прочитать файл: {_esc(_redact_secrets(format_user_error(exc)))}",
                             reply_markup=self._cancel_kb("creds"),
                         )
                         return
@@ -411,6 +425,9 @@ class SettingsScreensMixin:
                     )
                     return
 
+                old_web = getattr(self.cardinal, "web", None)
+                old_session = (getattr(old_web, "session_cookie", None) if old_web is not None else None) or os.environ.get("STARVELL_SESSION") or ""
+                old_sid = (getattr(old_web, "sid_cookie", None) if old_web is not None else None) or os.environ.get("STARVELL_SID") or ""
                 try:
                     self.cardinal.reload_credentials(
                         session_cookie=parsed.get("session"),
@@ -421,7 +438,18 @@ class SettingsScreensMixin:
                         updates["STARVELL_SESSION"] = parsed["session"]
                     if parsed.get("sid"):
                         updates["STARVELL_SID"] = parsed["sid"]
-                    update_env_file(self.env_path, updates)
+                    try:
+                        update_env_file(self.env_path, updates)
+                    except Exception:
+                        if old_session or old_sid:
+                            try:
+                                self.cardinal.reload_credentials(
+                                    session_cookie=old_session or None,
+                                    sid_cookie=old_sid or None,
+                                )
+                            except Exception:
+                                pass
+                        raise
                     self._clear_state(msg.chat.id, uid)
                     text, kb = self.creds_text_and_kb()
                     self._safe_send(
@@ -430,10 +458,10 @@ class SettingsScreensMixin:
                         reply_markup=kb,
                     )
                 except Exception as exc:
-                    log.warning("set_cookies err: %s", exc)
+                    log.warning("set_cookies err: %s", _redact_secrets(str(exc)))
                     self._safe_send(
                         msg.chat.id,
-                        f"❌ Куки не прошли проверку: {_esc(format_user_error(exc))}",
+                        f"❌ Куки не прошли проверку: {_esc(_redact_secrets(format_user_error(exc)))}",
                         reply_markup=self._cancel_kb("creds"),
                     )
 

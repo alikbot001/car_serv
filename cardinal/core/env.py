@@ -260,3 +260,22 @@ def mask_secret(val: str) -> str:
     if len(s) <= 8:
         return "••••••••"
     return f"{s[:3]}••••{s[-4:]}"
+
+_SECRET_INLINE_RE = re.compile(
+    r"""(?i)\b(STARVELL_API_KEY|STARVELL_SESSION|STARVELL_SID|TG_BOT_TOKEN|api[_-]?key|session|sid|token)\s*[:=]\s*[^\s,;'"]+"""
+)
+_TG_TOKEN_RE = re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b")
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+
+
+def redact_secrets(text: str) -> str:
+    """Маскирует секретные значения (ключи API, куки, токены) в произвольной строке."""
+    s = str(text or "")
+    for env_key in ("STARVELL_API_KEY", "STARVELL_SESSION", "STARVELL_SID", "TG_BOT_TOKEN"):
+        secret = (os.environ.get(env_key) or "").strip()
+        if len(secret) >= 6 and secret in s:
+            s = s.replace(secret, mask_secret(secret))
+    s = _TG_TOKEN_RE.sub("***TG_TOKEN***", s)
+    s = _BEARER_RE.sub(r"\1***", s)
+    s = _SECRET_INLINE_RE.sub(lambda m: f"{m.group(1)}=***", s)
+    return s

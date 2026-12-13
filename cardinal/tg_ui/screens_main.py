@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,106 @@ from cardinal.tg_ui.kit import (
 log = logging.getLogger("starvell.tg_ui.main")
 
 _CPU_SNAPSHOTS: dict[int, tuple[float, float]] = {}
+
+PROFILE_CAPTION_LIMIT = 1024
+PROFILE_TEXT_FALLBACK_LIMIT = 4096
+HOLD_SCHEDULE_MAX_DISPLAY = 5
+
+
+def _format_hold_countdown(remaining_sec: int) -> str:
+    """Форматирует оставшееся время до разморозки: '< 1 мин', '42 мин', '5 ч 12 м', '1 д 23 ч'."""
+    sec = max(0, int(remaining_sec))
+    if sec < 60:
+        return "< 1 мин"
+    if sec < 3600:
+        return f"{sec // 60} мин"
+    if sec < 86400:
+        hours, rem = divmod(sec, 3600)
+        mins = rem // 60
+        return f"{hours} ч {mins:02d} м" if mins > 0 else f"{hours} ч"
+    days, rem = divmod(sec, 86400)
+    hours = rem // 3600
+    return f"{days} д {hours} ч" if hours > 0 else f"{days} д"
+
+
+def _format_hold_release_dt(release_ts: float) -> str:
+    """Форматирует локальную дату/время разморозки в компактном виде 'DD.MM HH:MM'."""
+    try:
+        return datetime.fromtimestamp(float(release_ts)).astimezone().strftime("%d.%m %H:%M")
+    except (OSError, OverflowError, ValueError, TypeError):
+        return ""
+
+
+def _format_hold_schedule_block(
+    summary: dict[str, Any],
+    *,
+    max_items: int = HOLD_SCHEDULE_MAX_DISPLAY,
+    now_wall_ts: float | None = None,
+) -> str:
+    """Собирает HTML-блок расписания разморозки холда для /profile (пустая строка, если блок не нужен)."""
+    schedule = summary.get("hold_schedule")
+    if not isinstance(schedule, dict):
+        return ""
+
+    held_raw = summary.get("held_kopeks")
+    held_val: int | None = None
+    if held_raw is not None and not isinstance(held_raw, bool):
+        try:
+            held_val = int(held_raw)
+        except (TypeError, ValueError):
+            held_val = None
+
+    if held_val is not None and held_val <= 0:
+        return ""
+
+    available = bool(schedule.get("available", False))
+    raw_items = schedule.get("items")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+
+    if held_val is None and (not available or not items):
+        return ""
+
+    if not available:
+        source = str(schedule.get("source") or "").strip().lower()
+        if source == "unavailable":
+            return "\n\n⏳ <i>Расписание холда доступно при подключённой веб-сессии</i>"
+        if source == "auth_expired":
+            return "\n\n⏳ <i>Расписание холда недоступно: обновите веб-куки Starvell</i>"
+        return "\n\n⏳ <i>Расписание холда временно недоступно</i>"
+
+    if not items:
+        return "\n\n⏳ <i>Разморозка холда: активные транзакции не найдены</i>"
+
+    limit = max(1, int(max_items))
+    shown = items[:limit]
+    base_wall = float(now_wall_ts) if now_wall_ts is not None else time.time()
+    offset_sec = float(schedule.get("clock_offset_sec") or 0.0)
+    effective_now = base_wall + offset_sec
+
+    lines: list[str] = []
+    for item in shown:
+        amt_k = int(item.get("amount_kopeks") or 0)
+        amount_str = f"{kopeks_to_rub(amt_k):.2f} ₽"
+        rel_ts = float(item.get("release_ts") or 0.0)
+        rem_sec = max(0, int(rel_ts - effective_now))
+        countdown_esc = _esc(_format_hold_countdown(rem_sec))
+        dt_str = _format_hold_release_dt(rel_ts)
+        raw_id = str(item.get("order_short_id") or "").strip()
+        id_part = f" · <code>#{_esc(_trim_text(raw_id, 24))}</code>" if raw_id else ""
+        if dt_str:
+            lines.append(f"• <b>{amount_str}</b> — {dt_str} (через {countdown_esc}){id_part}")
+        else:
+            lines.append(f"• <b>{amount_str}</b> (через {countdown_esc}){id_part}")
+
+    if len(items) > len(shown):
+        rest = items[len(shown):]
+        rest_count = len(rest)
+        rest_kopeks = sum(int(i.get("amount_kopeks") or 0) for i in rest)
+        lines.append(f"… и ещё {rest_count} на <b>{kopeks_to_rub(rest_kopeks):.2f} ₽</b>")
+
+    tag_open = "<blockquote expandable>" if len(lines) >= 3 else "<blockquote>"
+    body = "\n".join(lines)
+    return f"\n\n⏳ <b>Разморозка холда</b>\n{tag_open}{body}</blockquote>"
 
 
 def _collect_system_metrics(cardinal: Any) -> dict[str, Any]:
@@ -183,6 +284,17 @@ class MainScreensMixin:
         if hasattr(self.store, "order_period_stats"):
             try:
                 today_ts, week_ts = period_cutoffs()
+                sync_fn = getattr(self.cardinal, "sync_orders_history", None)
+                if callable(sync_fn):
+                    try:
+                        sync_fn(
+                            max_pages=3,
+                            ttl=120.0,
+                            force=refresh,
+                            stop_before_ts=week_ts - 86400,
+                        )
+                    except Exception as sync_exc:
+                        log.debug("main_card sync_orders_history err: %s", sync_exc)
                 st = self.store.order_period_stats(today_ts, week_ts) or {}
                 today_orders = int(st.get("today_orders", 0) or 0)
                 week_orders = int(st.get("week_orders", 0) or 0)
@@ -337,48 +449,236 @@ class MainScreensMixin:
             overflow_mode=overflow_mode,
         )
 
-    def sys_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
-        from telebot.types import InlineKeyboardMarkup
+    def _collect_profile_summary(self, refresh: bool = False) -> dict[str, Any]:
+        get_summary = getattr(self.cardinal, "get_profile_summary", None)
+        if callable(get_summary):
+            try:
+                res = get_summary(ttl=120.0, force=refresh)
+                if isinstance(res, dict):
+                    return res
+            except Exception as exc:
+                log.debug("get_profile_summary err: %s", exc)
 
+        rub_k: int | None = None
+        held_k: int | None = None
+        withdrawable_k: int | None = None
         try:
             bal = self._get_balance_cached(ttl=60.0, force=refresh)
-            rub = kopeks_to_rub(bal.get("rubBalance"))
-            held = kopeks_to_rub(bal.get("heldRubBalance"))
-            withdrawable = kopeks_to_rub(bal.get("withdrawableRubBalance"))
-            bal_block = (
-                f"💰 Баланс: <b>{rub} ₽</b>\n"
-                f"🔒 Холд: <b>{held} ₽</b> · 💸 К выводу: <b>{withdrawable} ₽</b>"
-            )
+            if isinstance(bal, dict):
+                if bal.get("rubBalance") is not None:
+                    rub_k = int(bal["rubBalance"])
+                if bal.get("heldRubBalance") is not None:
+                    held_k = int(bal["heldRubBalance"])
+                if bal.get("withdrawableRubBalance") is not None:
+                    withdrawable_k = int(bal["withdrawableRubBalance"])
         except Exception:
-            bal_block = "💰 Баланс: <b>—</b>"
+            pass
 
+        rate_val: Any = None
         try:
             ex = self._get_exchange_rate_cached(kind="usdt-rub-payout", ttl=300.0, force=refresh)
-            rate = (
-                ex.get("rate")
-                or ex.get("value")
-                or ex.get("price")
-                or ex.get("buyRate")
-                or ex.get("sellRate")
-                or ex.get("usdtRub")
-            )
-            rate_str = f"{rate} ₽" if rate is not None else "—"
+            if isinstance(ex, dict):
+                for rk in ("course", "rate", "value", "price", "buyRate", "sellRate", "usdtRub"):
+                    if ex.get(rk) is not None:
+                        rate_val = ex[rk]
+                        break
         except Exception:
-            rate_str = "—"
+            pass
 
-        text = (
-            f"📊 <b>Профиль · Starvell Cardinal</b>\n\n"
-            f"👤 Аккаунт: <code>{_esc(self.cardinal.username)}</code>\n"
-            f"{bal_block}\n"
-            f"💱 USDT/RUB: <b>{_esc(rate_str)}</b>"
+        hold_schedule: dict[str, Any] | None = None
+        get_holds = getattr(self.cardinal, "get_hold_schedule", None)
+        if callable(get_holds):
+            try:
+                hs = get_holds(force=refresh)
+                if isinstance(hs, dict) and "available" in hs:
+                    hold_schedule = hs
+            except Exception as exc:
+                log.debug("_collect_profile_summary hold_schedule err: %s", exc)
+
+        return {
+            "username": str(getattr(self.cardinal, "username", "") or ""),
+            "public_id": str(getattr(self.cardinal, "public_id", "") or ""),
+            "rating": None,
+            "reviews_count": None,
+            "reviews_truncated": False,
+            "completed_orders_total": None,
+            "orders_truncated": False,
+            "avatar_url": "",
+            "rub_kopeks": rub_k,
+            "held_kopeks": held_k,
+            "withdrawable_kopeks": withdrawable_k,
+            "usdt_rub_rate": rate_val,
+            "hold_schedule": hold_schedule,
+        }
+
+    def _format_profile_caption_and_kb(self, summary: dict[str, Any]) -> tuple[str, Any]:
+        from telebot.types import InlineKeyboardMarkup
+
+        username = str(summary.get("username") or getattr(self.cardinal, "username", "") or "—")
+        username_esc = _esc(username)
+
+        reviews_count = summary.get("reviews_count")
+        rating = summary.get("rating")
+        reviews_truncated = bool(summary.get("reviews_truncated", False))
+        if reviews_count is None:
+            reviews_line = "<b>—</b>"
+        else:
+            rc_int = max(0, int(reviews_count))
+            rc_str = f"{rc_int:,}".replace(",", " ") + ("+" if reviews_truncated else "")
+            if rc_int > 0 and rating is not None:
+                reviews_line = f"<b>{rc_str}</b> (⭐ <b>{float(rating):.2f}</b>)"
+            else:
+                reviews_line = f"<b>{rc_str}</b>"
+
+        completed_total = summary.get("completed_orders_total")
+        orders_truncated = bool(summary.get("orders_truncated", False))
+        if completed_total is None:
+            completed_str = "—"
+        else:
+            completed_str = f"{max(0, int(completed_total)):,}".replace(",", " ") + (
+                "+" if orders_truncated else ""
+            )
+
+        rub_k = summary.get("rub_kopeks")
+        held_k = summary.get("held_kopeks")
+        withdrawable_k = summary.get("withdrawable_kopeks")
+        rub_str = f"{kopeks_to_rub(rub_k):.2f} ₽" if rub_k is not None else "—"
+        held_str = f"{kopeks_to_rub(held_k):.2f} ₽" if held_k is not None else "—"
+        withdrawable_str = f"{kopeks_to_rub(withdrawable_k):.2f} ₽" if withdrawable_k is not None else "—"
+
+        rate = summary.get("usdt_rub_rate")
+        rate_str = f"{_esc(str(rate))} ₽" if rate is not None else "—"
+
+        base_caption = (
+            "👤 <b>Профиль Starvell</b>\n\n"
+            f"<blockquote>• Аккаунт: <code>{username_esc}</code>\n"
+            f"• Отзывы: {reviews_line}\n"
+            f"• Заказов выполнено: <b>{completed_str}</b>\n"
+            f"• Баланс: <b>{rub_str}</b> · Холд: <b>{held_str}</b>\n"
+            f"• К выводу: <b>{withdrawable_str}</b> · USDT/RUB: <b>{rate_str}</b></blockquote>"
         )
+
+        caption = base_caption
+        fitted = False
+        for k in range(HOLD_SCHEDULE_MAX_DISPLAY, 0, -1):
+            block = _format_hold_schedule_block(summary, max_items=k)
+            if not block:
+                caption = base_caption
+                fitted = True
+                break
+            candidate = base_caption + block
+            if len(candidate) <= PROFILE_CAPTION_LIMIT:
+                caption = candidate
+                fitted = True
+                break
+
+        if not fitted:
+            schedule = summary.get("hold_schedule")
+            raw_items = schedule.get("items") if isinstance(schedule, dict) else None
+            items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+            if isinstance(schedule, dict) and schedule.get("available") and items:
+                first = items[0]
+                amt_str = f"{kopeks_to_rub(int(first.get('amount_kopeks') or 0)):.2f} ₽"
+                eff_now = time.time() + float(schedule.get("clock_offset_sec") or 0.0)
+                rem_sec = max(0, int(float(first.get("release_ts") or 0.0) - eff_now))
+                cd_esc = _esc(_format_hold_countdown(rem_sec))
+                compact = f"\n\n⏳ Ближайшая разморозка: <b>{amt_str}</b> (через {cd_esc})"
+                if len(base_caption + compact) <= PROFILE_CAPTION_LIMIT:
+                    caption = base_caption + compact
+                else:
+                    caption = base_caption
+            else:
+                caption = base_caption
+
+        caption = _truncate_html(caption, PROFILE_CAPTION_LIMIT)
+        if len(caption) > PROFILE_CAPTION_LIMIT:
+            vis_budget = PROFILE_CAPTION_LIMIT
+            for _ in range(12):
+                if len(caption) <= PROFILE_CAPTION_LIMIT:
+                    break
+                overflow = len(caption) - PROFILE_CAPTION_LIMIT
+                prev_len = len(caption)
+                vis_budget = max(1, vis_budget - max(16, overflow))
+                caption = _truncate_html(caption, vis_budget)
+                if len(caption) >= prev_len and vis_budget > 1:
+                    vis_budget = max(1, vis_budget // 2)
+                    caption = _truncate_html(caption, vis_budget)
+
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn("🛒 Заказы", "sc:orders", style="primary"),
-            _btn("🔄 Обновить", "sc:sys:r"),
+            _btn("🔄 Обновить", "sc:profile:r"),
         )
         kb.add(_btn("⬅️ Назад", "sc:main"))
-        return text, kb
+        return caption, kb
+
+    def sys_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
+        summary = self._collect_profile_summary(refresh=refresh)
+        return self._format_profile_caption_and_kb(summary)
+
+    def profile_card_and_kb(self, refresh: bool = False) -> tuple[str, Any, bytes | None]:
+        summary = self._collect_profile_summary(refresh=refresh)
+        caption, kb = self._format_profile_caption_and_kb(summary)
+        avatar_bytes: bytes | None = None
+        get_avatar = getattr(self.cardinal, "get_profile_avatar", None)
+        if callable(get_avatar):
+            try:
+                av_url = str(summary.get("avatar_url") or "").strip() or None
+                avatar_bytes = get_avatar(ttl=300.0, force=refresh, avatar_url=av_url)
+            except Exception as exc:
+                log.debug("get_profile_avatar err: %s", exc)
+                avatar_bytes = None
+        return caption, kb, avatar_bytes
+
+    def _send_profile_card(
+        self,
+        chat_id: int,
+        *,
+        refresh: bool = False,
+        msg: Any = None,
+        msg_id: int | None = None,
+        call_id: str | None = None,
+    ) -> None:
+        if self._is_headless():
+            return
+        caption_html, kb, avatar_bytes = self.profile_card_and_kb(refresh=refresh)
+        photo_bytes = avatar_bytes
+        if photo_bytes is None:
+            render_fn = getattr(_ui_kit, "render_section_banner", None)
+            if callable(render_fn):
+                try:
+                    photo_bytes = render_fn(
+                        bg_theme="accounts",
+                        title="Профиль",
+                        badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
+                    )
+                except Exception as exc:
+                    log.debug("profile fallback render_section_banner err: %s", exc)
+                    photo_bytes = None
+
+        if photo_bytes is None:
+            safe_edit_text(
+                self.bot,
+                chat_id,
+                _truncate_html(caption_html, 4096),
+                reply_markup=kb,
+                msg=msg,
+                msg_id=msg_id,
+                call_id=call_id,
+            )
+            return
+
+        send_or_edit_card(
+            self.bot,
+            chat_id,
+            photo_bytes,
+            _truncate_html(caption_html, 1024),
+            reply_markup=kb,
+            msg=msg,
+            msg_id=msg_id,
+            call_id=call_id,
+            fallback_html=_truncate_html(caption_html, 4096),
+        )
 
     def help_text_and_kb(self) -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
@@ -397,7 +697,7 @@ class MainScreensMixin:
         ]
 
         plugin_entries: list[str] = []
-        accounted_cmds: set[str] = {"start", "menu", "help", "cancel", "plugins", "restart"}
+        accounted_cmds: set[str] = {"start", "menu", "profile", "help", "cancel", "plugins", "restart"}
 
         host = getattr(self.cardinal, "host", None)
         loaded_plugins = list(getattr(host, "plugins", []) or []) if host is not None else []
@@ -437,7 +737,7 @@ class MainScreensMixin:
 
         lines.append("")
         lines.append(
-            "<b>Команды:</b> <code>/menu</code> — меню · <code>/help</code> — справка · <code>/restart</code> — перезапуск · <code>/cancel</code> — отменить ввод"
+            "<b>Команды:</b> <code>/menu</code> — меню · <code>/profile</code> — профиль · <code>/help</code> — справка · <code>/restart</code> — перезапуск · <code>/cancel</code> — отменить ввод"
         )
 
         kb = InlineKeyboardMarkup(row_width=1)
@@ -456,6 +756,18 @@ class MainScreensMixin:
                 self._send_main_card(msg.chat.id, refresh=False)
 
             self._guard_message_handler("cmd_menu", msg, _run)
+
+        @bot.message_handler(commands=["profile"])
+        def _cmd_profile(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                self._clear_state(msg.chat.id, uid)
+                self._send_profile_card(msg.chat.id, refresh=False)
+
+            self._guard_message_handler("cmd_profile", msg, _run)
 
         @bot.message_handler(commands=["help"])
         def _cmd_help(msg):
@@ -546,39 +858,17 @@ class MainScreensMixin:
             self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
             return True
 
-        if data == "sc:sys":
-            text, kb = self.sys_text_and_kb(refresh=False)
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="accounts",
-                title="Профиль",
-                badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-            )
+        if data in ("sc:sys", "sc:profile"):
+            self._send_profile_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
             return True
 
-        if data == "sc:sys:r":
-            text, kb = self.sys_text_and_kb(refresh=True)
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="accounts",
-                title="Профиль",
-                badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-            )
+        if data in ("sc:sys:r", "sc:profile:r"):
+            self._send_profile_card(cid, refresh=True, msg=call.message, msg_id=mid, call_id=call.id)
             return True
 
         if data.startswith("sc:cancel:"):
             target = data.split(":", 2)[2]
-            self._awaiting_state.pop(cid, None)
+            self._clear_state(cid, uid)
             if target == "main":
                 self._send_main_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
                 return True
@@ -625,18 +915,8 @@ class MainScreensMixin:
                     call_id=call.id,
                 )
                 return True
-            if target == "sys":
-                self._send_section_card(
-                    cid,
-                    text,
-                    kb,
-                    bg_theme="accounts",
-                    title="Профиль",
-                    badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
-                    msg=call.message,
-                    msg_id=mid,
-                    call_id=call.id,
-                )
+            if target in ("sys", "profile"):
+                self._send_profile_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
                 return True
             if target == "orders":
                 self._send_section_card(

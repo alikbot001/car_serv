@@ -1026,6 +1026,7 @@ class StarvellLauncherApp:
     # Логи, копирование и сохранение отчёта
     # ------------------------------------------------------------------
     def _append_log(self, line: str) -> None:
+        line = redact_secrets(line)
         tag = classify_log_line(line)
         self._log_lines.append(line)
         if len(self._log_lines) > MAX_LOG_LINES:

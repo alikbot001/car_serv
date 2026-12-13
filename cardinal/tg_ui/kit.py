@@ -343,6 +343,12 @@ def make_button(
             raise ValueError(f"callback_data exceeds 64 UTF-8 bytes ({len(cb_str.encode('utf-8'))}B): {cb_str!r}")
         callback_data = cb_str
 
+    if copy_text is not None and (callback_data is not None or url is not None):
+        log.warning(
+            "make_button: copy_text is mutually exclusive with callback_data/url in Telegram Bot API (text=%r)",
+            text,
+        )
+
     import telebot.types as tb_types
 
     btn_cls = _get_styled_button_class(tb_types.InlineKeyboardButton)
@@ -356,8 +362,8 @@ def make_button(
     )
 
 
-def strip_markup_styles(markup: Any) -> Any:
-    """Клонирует InlineKeyboardMarkup без style и icon_custom_emoji_id для fallback старых API."""
+def strip_markup_styles(markup: Any, *, strip_copy_text: bool = False) -> Any:
+    """Клонирует InlineKeyboardMarkup без style/icon_custom_emoji_id (и опционально copy_text) для fallback старых API."""
     if markup is None:
         return None
     rows = getattr(markup, "keyboard", None)
@@ -386,7 +392,7 @@ def strip_markup_styles(markup: Any) -> Any:
             raw_copy = getattr(btn, "_ui_copy_text", None)
             if not isinstance(raw_copy, (str, dict)):
                 raw_copy = getattr(btn, "copy_text", None)
-            copy_text = raw_copy if isinstance(raw_copy, (str, dict)) else None
+            copy_text = None if strip_copy_text else (raw_copy if isinstance(raw_copy, (str, dict)) else None)
             if copy_text is not None:
                 new_btn = make_button(text, callback_data=cb, url=url, style=None, copy_text=copy_text)
             else:
@@ -2320,7 +2326,7 @@ def _try_edit_caption_in_place(
                     chat_id=chat_id,
                     message_id=target_mid,
                     parse_mode="HTML",
-                    reply_markup=strip_markup_styles(reply_markup),
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in cap_err),
                 )
                 _remember_msg_kind(chat_id, target_mid, "photo")
                 _answer_cb(bot, call_id)
@@ -2432,7 +2438,7 @@ def safe_edit_text(
                     text_html,
                     chat_id,
                     target_mid,
-                    reply_markup=strip_markup_styles(reply_markup),
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
                     parse_mode="HTML",
                 )
                 _remember_msg_kind(chat_id, target_mid, "text")
@@ -2543,7 +2549,7 @@ def send_or_edit_card(
                             media=media,
                             chat_id=chat_id,
                             message_id=target_mid,
-                            reply_markup=strip_markup_styles(reply_markup),
+                            reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
                         )
                         _remember_msg_kind(chat_id, target_mid, "photo")
                         _answer_cb(bot, call_id)

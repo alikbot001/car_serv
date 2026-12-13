@@ -10,6 +10,7 @@ from typing import Any
 
 from cardinal.api.seller_api import rub_to_kopeks
 from cardinal.core.compat import MessageTypes
+from cardinal.core.env import redact_secrets
 
 log = logging.getLogger("starvell.features")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -503,9 +504,9 @@ class FeatureEngine:
                 return
             self._err_last_ts[key] = now
 
-        src_esc = html.escape(str(source))
+        src_esc = html.escape(redact_secrets(str(source)))
         raw_msg = f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException) else str(exc)
-        msg_esc = html.escape(raw_msg[:800])
+        msg_esc = html.escape(redact_secrets(raw_msg)[:800])
         text = f"⚠️ <b>Ошибка [{src_esc}]</b>\n<code>{msg_esc}</code>"
         try:
             self.cardinal.telegram.send_notification(text)
