@@ -39,6 +39,7 @@ __all__ = [
     "make_button",
     "period_cutoffs",
     "render_dashboard_card",
+    "render_profile_banner",
     "render_section_banner",
     "rich_data_table",
     "rich_divider",
@@ -186,6 +187,8 @@ _BLADE_BASE_CACHE_MAX = 12
 _BLADE_BASE_CACHE: OrderedDict[tuple[str, int, int, int, int, int], Any] = OrderedDict()
 _SECTION_BANNER_CACHE_MAX = 24
 _SECTION_BANNER_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+_PROFILE_BANNER_CACHE_MAX = 16
+_PROFILE_BANNER_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 _BANNER_WIDTH = _CARD_WIDTH
 _BANNER_HEIGHT = 720  # Native 1:1 Retina 1280x720 matching emerald-silk 3D assets
 _BLADE_ZONE_X1 = 1236
@@ -1729,6 +1732,388 @@ def render_section_banner(
         while len(_SECTION_BANNER_CACHE) > _SECTION_BANNER_CACHE_MAX:
             _SECTION_BANNER_CACHE.popitem(last=False)
     return png_bytes
+
+
+def render_profile_banner(
+    avatar_bytes: bytes | None,
+    *,
+    username: str = "Starvell",
+    subtitle: str = "STARVELL PROFILE",
+    badge_text: str = "",
+    badge_tone: str = "success",
+    bg_theme: str = "accounts",
+    rows: Sequence[tuple[Any, ...]] = (),
+) -> bytes | None:
+    """Рендерит 1280x720 (16:9) Split Blade баннер профиля с круглым аватаром в левой зоне."""
+    fallback_badge = str(username or "")
+
+    def _fallback() -> bytes | None:
+        return render_section_banner(
+            bg_theme=bg_theme,
+            title="Профиль",
+            badge_text=fallback_badge,
+        )
+
+    if not isinstance(avatar_bytes, (bytes, bytearray)) or not avatar_bytes:
+        return _fallback()
+
+    avatar_hash = hashlib.blake2b(avatar_bytes, digest_size=16).hexdigest()
+    rows_key = tuple(tuple(str(c) for c in r) for r in (rows or ()))
+    cache_key = (
+        avatar_hash,
+        str(bg_theme or ""),
+        str(username or ""),
+        str(subtitle or ""),
+        str(badge_text or ""),
+        str(badge_tone or ""),
+        rows_key,
+    )
+    with _CACHE_LOCK:
+        cached = _PROFILE_BANNER_CACHE.get(cache_key)
+        if cached is not None:
+            _PROFILE_BANNER_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+    except Exception:
+        return _fallback()
+
+    f_brand_sm = _get_font(18, bold=True)
+    if _is_legacy_bitmap_font(f_brand_sm):
+        return _fallback()
+
+    width = _BANNER_WIDTH
+    height = _BANNER_HEIGHT
+    to_close: list[Any] = []
+
+    try:
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+
+        with Image.open(io.BytesIO(avatar_bytes)) as raw_av:
+            av_rgba = raw_av.convert("RGBA")
+        to_close.append(av_rgba)
+
+        aw, ah = av_rgba.size
+        if aw <= 0 or ah <= 0:
+            return _fallback()
+
+        avatar_d = 376
+        avatar_r = avatar_d // 2
+        cx = 285
+        cy = 360
+
+        side = min(aw, ah)
+        crop_left = (aw - side) // 2
+        crop_top = (ah - side) // 2
+        av_sq = av_rgba.crop((crop_left, crop_top, crop_left + side, crop_top + side))
+        to_close.append(av_sq)
+
+        av_resized = av_sq.resize((avatar_d, avatar_d), resample)
+        to_close.append(av_resized)
+
+        # Backing circle so transparent PNG avatars stay crisp on the dark emerald backdrop
+        av_plate = Image.new("RGBA", (avatar_d, avatar_d), (10, 26, 20, 255))
+        to_close.append(av_plate)
+        av_opaque = Image.alpha_composite(av_plate, av_resized)
+        to_close.append(av_opaque)
+
+        ss = 2
+        hi_d = avatar_d * ss
+        hi_mask = Image.new("L", (hi_d, hi_d), 0)
+        to_close.append(hi_mask)
+        ImageDraw.Draw(hi_mask).ellipse([0, 0, hi_d - 1, hi_d - 1], fill=255)
+        circ_mask = hi_mask.resize((avatar_d, avatar_d), resample)
+        to_close.append(circ_mask)
+
+        canvas, meta = _load_split_blade_base(bg_theme, width, height, fallback_emerald=True)
+        if canvas is None:
+            return _fallback()
+        to_close.append(canvas)
+
+        # Soft dark drop-shadow behind avatar
+        shadow_raw = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        to_close.append(shadow_raw)
+        sd = ImageDraw.Draw(shadow_raw)
+        shadow_r = avatar_r + 14
+        sd.ellipse(
+            [cx - shadow_r, cy + 10 - shadow_r, cx + shadow_r, cy + 10 + shadow_r],
+            fill=(2, 10, 8, 175),
+        )
+        shadow_blur = shadow_raw.filter(ImageFilter.GaussianBlur(radius=22))
+        to_close.append(shadow_blur)
+
+        canvas_shadowed = Image.alpha_composite(canvas, shadow_blur)
+        to_close.append(canvas_shadowed)
+        canvas = canvas_shadowed
+
+        # Composite circular avatar at (cx, cy)
+        canvas.paste(av_opaque, (cx - avatar_r, cy - avatar_r), circ_mask)
+
+        # 2x supersampled champagne-gold (#E2C275, width 5) ring + inner dark hairline (#0A1A14)
+        ring_pad = 24
+        ring_box = avatar_d + ring_pad * 2
+        hi_ring_box = ring_box * ss
+        hi_ring = Image.new("RGBA", (hi_ring_box, hi_ring_box), (0, 0, 0, 0))
+        to_close.append(hi_ring)
+        rd = ImageDraw.Draw(hi_ring)
+        pad_hi = ring_pad * ss
+        # Subtle outer gold glow
+        rd.ellipse(
+            [pad_hi - 8, pad_hi - 8, pad_hi + hi_d + 8, pad_hi + hi_d + 8],
+            outline=(226, 194, 117, 68),
+            width=10,
+        )
+        # Main champagne-gold ring (#E2C275, width 5 at 1x -> 10 at 2x)
+        rd.ellipse(
+            [pad_hi - 5, pad_hi - 5, pad_hi + hi_d + 5, pad_hi + hi_d + 5],
+            outline=(226, 194, 117, 245),
+            width=10,
+        )
+        # Inner dark hairline (#0A1A14, width 2 at 1x -> 4 at 2x)
+        rd.ellipse(
+            [pad_hi + 2, pad_hi + 2, pad_hi + hi_d - 2, pad_hi + hi_d - 2],
+            outline=(10, 26, 20, 240),
+            width=4,
+        )
+        ring_layer = hi_ring.resize((ring_box, ring_box), resample)
+        to_close.append(ring_layer)
+
+        ring_full = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        to_close.append(ring_full)
+        ring_full.paste(ring_layer, (cx - avatar_r - ring_pad, cy - avatar_r - ring_pad))
+        canvas_ringed = Image.alpha_composite(canvas, ring_full)
+        to_close.append(canvas_ringed)
+        canvas = canvas_ringed
+
+        # Right Zone Split Blade Typography (matching render_section_banner)
+        accent_hex = str(meta.get("accent", "#E2C275"))
+        gold_rgb = (226, 194, 117)
+        blade_top_x = int(meta.get("blade_top_x", 614))
+        zone_x0 = blade_top_x + 32
+        zone_x1 = _BLADE_ZONE_X1
+        zone_w = zone_x1 - zone_x0
+
+        clean_brand = _sanitize_card_text("STARVELL CARDINAL").upper()
+        clean_title = _sanitize_card_text(username) or "Starvell"
+        clean_sub = _sanitize_card_text(subtitle)
+        clean_badge = _sanitize_card_text(badge_text)
+        badge_color = _resolve_badge_tone_color(badge_tone, accent_hex=accent_hex)
+        hud_rows = _collect_hud_rows(rows or (), (), max_rows=3)
+
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        to_close.append(overlay)
+        od = ImageDraw.Draw(overlay)
+
+        if hud_rows:
+            f_title_a = _get_font(54, bold=True)
+            f_title_b = _get_font(44, bold=True)
+            f_title_c = _get_font(36, bold=True)
+            f_sub = _get_font(20, bold=False)
+            f_badge = _get_font(20, bold=True)
+
+            f_title = f_title_a
+            if _text_width(od, clean_title, f_title) > zone_w:
+                f_title = f_title_b
+            if _text_width(od, clean_title, f_title) > zone_w:
+                f_title = f_title_c
+            title_fit = _truncate_px(od, clean_title, f_title, zone_w)
+            _, title_t, _, title_h = _text_metrics(od, title_fit, f_title)
+
+            cur_y = 66
+            bar_y = cur_y
+            od.rounded_rectangle(
+                [zone_x0, bar_y, zone_x0 + 64, bar_y + 3],
+                radius=2,
+                fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 230),
+            )
+            cur_y += 16
+
+            brand_y = cur_y
+            if clean_brand:
+                cur_y += 28
+
+            title_y = int(round(cur_y - title_t))
+            cur_y += max(44, title_h) + 16
+
+            sub_lines = _wrap_text_px(od, clean_sub, f_sub, zone_w, max_lines=1) if clean_sub else []
+            sub_y0 = cur_y
+            if sub_lines:
+                cur_y += 30
+
+            badge_info: tuple[tuple[int, int, int, int], str, str] | None = None
+            if clean_badge:
+                badge_info = _draw_status_pill_overlay(
+                    od,
+                    zone_x0,
+                    cur_y,
+                    clean_badge,
+                    f_badge,
+                    badge_color,
+                    zone_w,
+                    pill_h=44,
+                )
+                cur_y += 44 + 24
+            else:
+                cur_y += 10
+
+            divider_y = cur_y
+            od.line([zone_x0, divider_y, zone_x1, divider_y], fill=(218, 190, 134, 65), width=1)
+            od.line(
+                [zone_x0, divider_y, zone_x0 + 84, divider_y],
+                fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 225),
+                width=2,
+            )
+            rows_start_y = divider_y + 18
+
+            avail_h = max(60, (height - 56) - rows_start_y)
+            row_h = min(84, max(58, avail_h // max(1, len(hud_rows))))
+            _draw_hud_rows_overlay(od, zone_x0, zone_x1, rows_start_y, row_h, len(hud_rows))
+
+            canvas_comp = Image.alpha_composite(canvas, overlay)
+            to_close.append(canvas_comp)
+            canvas = canvas_comp
+            draw = ImageDraw.Draw(canvas)
+
+            if clean_brand:
+                brand_fit = _truncate_px(draw, clean_brand, f_brand_sm, zone_w)
+                draw.text((zone_x0, brand_y + 1), brand_fit, font=f_brand_sm, fill=(2, 12, 8, 160))
+                draw.text((zone_x0, brand_y), brand_fit, font=f_brand_sm, fill=accent_hex)
+
+            draw.text((zone_x0, title_y + 3), title_fit, font=f_title, fill=(2, 12, 8, 190))
+            draw.text((zone_x0, title_y), title_fit, font=f_title, fill="#FFFFFF")
+
+            if sub_lines:
+                draw.text((zone_x0, sub_y0), sub_lines[0], font=f_sub, fill="#B6CCC2")
+
+            if badge_info is not None:
+                (bx0, by0, bx1, by1), badge_fit, lifted_badge = badge_info
+                draw_status_dot(draw, bx0 + 22, (by0 + by1) / 2.0, 5.5, fill=lifted_badge)
+                badge_txt_col = _blend_hex(lifted_badge, "#FFFFFF", 0.74)
+                _draw_centered_text(draw, bx0 + 38, by0, by1, badge_fit, f_badge, badge_txt_col)
+
+            _draw_hud_rows_text(draw, zone_x0, zone_x1, rows_start_y, row_h, hud_rows)
+        else:
+            f_brand = _get_font(20, bold=True)
+            f_title_xl = _get_font(76, bold=True)
+            f_title_lg = _get_font(64, bold=True)
+            f_title_md = _get_font(52, bold=True)
+            f_title_sm = _get_font(42, bold=True)
+            f_sub = _get_font(22, bold=False)
+            f_badge = _get_font(24, bold=True)
+
+            f_title = f_title_xl
+            if _text_width(od, clean_title, f_title) > zone_w:
+                f_title = f_title_lg
+            if _text_width(od, clean_title, f_title) > zone_w:
+                f_title = f_title_md
+            if _text_width(od, clean_title, f_title) > zone_w:
+                f_title = f_title_sm
+            title_fit = _truncate_px(od, clean_title, f_title, zone_w)
+            _, title_t, _, title_vis_h = _text_metrics(od, title_fit, f_title)
+
+            sub_lines = _wrap_text_px(od, clean_sub, f_sub, zone_w, max_lines=2) if clean_sub else []
+
+            bar_h = 3
+            brand_h = 28 if clean_brand else 0
+            sub_h = (len(sub_lines) * 32) if sub_lines else 0
+            badge_h = 54 if clean_badge else 0
+
+            gap_bar_brand = 16 if clean_brand else 0
+            gap_brand_title = 18 if clean_brand else 0
+            gap_title_sub = 20 if sub_lines else 0
+            gap_to_badge = 30 if clean_badge else 0
+
+            total_block_h = (
+                bar_h
+                + gap_bar_brand
+                + brand_h
+                + gap_brand_title
+                + title_vis_h
+                + gap_title_sub
+                + sub_h
+                + gap_to_badge
+                + badge_h
+            )
+            cur_y = max(72.0, (height / 2.0) - total_block_h / 2.0)
+
+            bar_y = int(round(cur_y))
+            od.rounded_rectangle(
+                [zone_x0, bar_y, zone_x0 + 72, bar_y + 3],
+                radius=2,
+                fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 230),
+            )
+            cur_y += bar_h + gap_bar_brand
+
+            brand_y = int(round(cur_y))
+            if clean_brand:
+                cur_y += brand_h + gap_brand_title
+
+            title_y = int(round(cur_y - title_t))
+            cur_y += title_vis_h + gap_title_sub
+
+            sub_y0 = int(round(cur_y))
+            if sub_lines:
+                cur_y += sub_h + gap_to_badge
+            elif clean_badge:
+                cur_y += gap_to_badge
+
+            badge_info_empty: tuple[tuple[int, int, int, int], str, str] | None = None
+            if clean_badge:
+                badge_info_empty = _draw_status_pill_overlay(
+                    od,
+                    zone_x0,
+                    int(round(cur_y)),
+                    clean_badge,
+                    f_badge,
+                    badge_color,
+                    zone_w,
+                    pill_h=badge_h,
+                )
+
+            canvas_comp = Image.alpha_composite(canvas, overlay)
+            to_close.append(canvas_comp)
+            canvas = canvas_comp
+            draw = ImageDraw.Draw(canvas)
+
+            if clean_brand:
+                brand_fit = _truncate_px(draw, clean_brand, f_brand, zone_w)
+                draw.text((zone_x0, brand_y + 2), brand_fit, font=f_brand, fill=(2, 12, 8, 160))
+                draw.text((zone_x0, brand_y), brand_fit, font=f_brand, fill=accent_hex)
+
+            draw.text((zone_x0, title_y + 4), title_fit, font=f_title, fill=(2, 12, 8, 200))
+            draw.text((zone_x0, title_y), title_fit, font=f_title, fill="#FFFFFF")
+
+            for idx, sln in enumerate(sub_lines):
+                draw.text((zone_x0, sub_y0 + idx * 32), sln, font=f_sub, fill="#B6CCC2")
+
+            if badge_info_empty is not None:
+                (bx0, by0, bx1, by1), badge_fit, lifted_badge = badge_info_empty
+                draw_status_dot(draw, bx0 + 22, (by0 + by1) / 2.0, 6.0, fill=lifted_badge)
+                badge_txt_col = _blend_hex(lifted_badge, "#FFFFFF", 0.72)
+                _draw_centered_text(draw, bx0 + 40, by0, by1, badge_fit, f_badge, badge_txt_col)
+
+        out_rgb = canvas.convert("RGB")
+        to_close.append(out_rgb)
+        buf = io.BytesIO()
+        out_rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
+        out_bytes = buf.getvalue()
+    except Exception as exc:
+        log.debug("render_profile_banner failed: %s", exc)
+        return _fallback()
+    finally:
+        for im in to_close:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+    with _CACHE_LOCK:
+        _PROFILE_BANNER_CACHE[cache_key] = out_bytes
+        _PROFILE_BANNER_CACHE.move_to_end(cache_key)
+        while len(_PROFILE_BANNER_CACHE) > _PROFILE_BANNER_CACHE_MAX:
+            _PROFILE_BANNER_CACHE.popitem(last=False)
+    return out_bytes
 
 def render_dashboard_card(
     *,
@@ -3676,6 +4061,7 @@ _TOGGLE_KEY_MAP: dict[str, str] = {
     "arev": "auto_review_reply",
     "aresp": "auto_responder",
     "nm": "notify_messages",
+    "nmo": "notify_outgoing_messages",
     "no": "notify_orders",
     "nr": "notify_reviews",
     "ne": "notify_errors",

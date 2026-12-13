@@ -56,6 +56,7 @@ DEFAULT_KV: dict[str, str] = {
     "auto_restore_qty": "1",
     "auto_disable": "0",
     "notify_messages": "1",
+    "notify_outgoing_messages": "1",
     "notify_orders": "1",
     "notify_reviews": "1",
     "notify_errors": "1",

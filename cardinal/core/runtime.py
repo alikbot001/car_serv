@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, wait as futures_wait
 from pathlib import Path
 from typing import Any, Callable
@@ -33,6 +34,7 @@ from cardinal.core.compat import (
     ChatShortcut,
     Lot,
     LotFields,
+    Message,
     MessageTypes,
     NewMessageEvent,
     NewOrderEvent,
@@ -692,6 +694,8 @@ class StarvellCardinal:
         self._profile_summary_cache: tuple[float, dict[str, Any]] | None = None
         self._avatar_cache: tuple[float, str, bytes | None] | None = None
         self._hold_schedule_cache: tuple[float, float, dict[str, Any]] | None = None
+        self._sent_msg_origins: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        self._sent_text_sigs: OrderedDict[tuple[str, str], list[tuple[float, str]]] = OrderedDict()
 
         self.api = SellerAPI(api_key)
         try:
@@ -1520,8 +1524,177 @@ class StarvellCardinal:
                 return found
         raise ValueError(f"не удалось определить чат Starvell: chat_id={chat_id!r}, author={author!r}")
 
+    @staticmethod
+    def _extract_sent_msg_id(api_response: Any) -> str:
+        if not isinstance(api_response, dict):
+            return ""
+        for key in ("id", "messageId", "message_id"):
+            val = api_response.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        for nested_key in ("data", "message"):
+            nested = api_response.get(nested_key)
+            if isinstance(nested, dict):
+                for key in ("id", "messageId", "message_id"):
+                    val = nested.get(key)
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+        return ""
+
+    @staticmethod
+    def _norm_sent_text(text: Any) -> str:
+        return " ".join(str(text or "").split())
+
+    def _prune_sent_trackers_locked(self, now_mono: float) -> None:
+        origins = getattr(self, "_sent_msg_origins", None)
+        if origins is not None:
+            while origins:
+                k, (ts, _) = next(iter(origins.items()))
+                if now_mono - ts > 600.0 or len(origins) > 512:
+                    origins.popitem(last=False)
+                else:
+                    break
+        sigs = getattr(self, "_sent_text_sigs", None)
+        if sigs is not None:
+            expired_keys: list[tuple[str, str]] = []
+            for k, entries in list(sigs.items()):
+                fresh = [(ts, s) for ts, s in entries if now_mono - ts <= 45.0]
+                if fresh:
+                    sigs[k] = fresh
+                else:
+                    expired_keys.append(k)
+            for k in expired_keys:
+                sigs.pop(k, None)
+            while len(sigs) > 256:
+                sigs.popitem(last=False)
+
+    def record_outgoing_message(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        source: str = "bot",
+        api_response: Any = None,
+        images: list[str] | None = None,
+    ) -> str:
+        cid = str(chat_id or "").strip()
+        src = str(source or "bot").strip().lower() or "bot"
+        mid = self._extract_sent_msg_id(api_response)
+        now_mono = time.monotonic()
+        norm = self._norm_sent_text(text)
+
+        cache_lock = getattr(self, "_cache_lock", None)
+        if cache_lock is not None:
+            with cache_lock:
+                if not hasattr(self, "_sent_msg_origins"):
+                    self._sent_msg_origins = OrderedDict()
+                if not hasattr(self, "_sent_text_sigs"):
+                    self._sent_text_sigs = OrderedDict()
+                self._prune_sent_trackers_locked(now_mono)
+                if mid:
+                    self._sent_msg_origins[mid] = (now_mono, src)
+                    self._sent_msg_origins.move_to_end(mid)
+                    while len(self._sent_msg_origins) > 512:
+                        self._sent_msg_origins.popitem(last=False)
+                if cid and norm:
+                    sig = (cid, norm)
+                    bucket = [
+                        (ts, s)
+                        for ts, s in self._sent_text_sigs.get(sig, [])
+                        if now_mono - ts <= 45.0
+                    ]
+                    bucket.append((now_mono, src))
+                    self._sent_text_sigs[sig] = bucket[-16:]
+                    self._sent_text_sigs.move_to_end(sig)
+                    while len(self._sent_text_sigs) > 256:
+                        self._sent_text_sigs.popitem(last=False)
+
+        store = getattr(self, "store", None)
+        if mid and cid and store is not None and hasattr(store, "record_chat_message"):
+            try:
+                store.record_chat_message(
+                    mid,
+                    cid,
+                    author_id=str(getattr(self, "public_id", "") or ""),
+                    author_name=str(getattr(self, "username", "") or ""),
+                    direction="out",
+                    source=src,
+                    content=str(text or ""),
+                    images=images,
+                    created_ts=int(time.time()),
+                )
+            except Exception as exc:
+                log.debug("record_outgoing_message store err: %s", exc)
+        return mid
+
+    def consume_sent_origin(self, mid: str, chat_id: str, content: str) -> str | None:
+        now_mono = time.monotonic()
+        mid_s = str(mid or "").strip()
+        cid = str(chat_id or "").strip()
+        norm = self._norm_sent_text(content)
+        cache_lock = getattr(self, "_cache_lock", None)
+        if cache_lock is None:
+            return None
+        with cache_lock:
+            self._prune_sent_trackers_locked(now_mono)
+            origins = getattr(self, "_sent_msg_origins", None)
+            sigs = getattr(self, "_sent_text_sigs", None)
+            if mid_s and origins is not None and mid_s in origins:
+                _, src = origins.pop(mid_s)
+                if cid and norm and sigs is not None and (cid, norm) in sigs:
+                    bucket = sigs.get((cid, norm), [])
+                    for idx, (_, b_src) in enumerate(bucket):
+                        if b_src == src:
+                            bucket.pop(idx)
+                            break
+                    if not bucket:
+                        sigs.pop((cid, norm), None)
+                return src
+            if cid and norm and sigs is not None and (cid, norm) in sigs:
+                bucket = sigs.get((cid, norm), [])
+                if bucket:
+                    _, src = bucket.pop(0)
+                    if not bucket:
+                        sigs.pop((cid, norm), None)
+                    return src
+        return None
+
     def send_message(self, chat_id: Any, text: str, author: Any = None, **kwargs) -> dict:
-        return self.api.send_message(self.resolve_chat(chat_id, author), text)
+        _source = str(kwargs.pop("_source", "bot") or "bot").strip().lower() or "bot"
+        cid = self.resolve_chat(chat_id, author)
+        res = self.api.send_message(cid, text)
+        mid = self.record_outgoing_message(cid, text, source=_source, api_response=res)
+        if _source == "bot":
+            tg_ui = getattr(self, "tg_ui", None)
+            if tg_ui is not None and hasattr(tg_ui, "notify_outgoing_message"):
+                peer_username = str(author or "").strip()
+                if not peer_username:
+                    store = getattr(self, "store", None)
+                    if store is not None and hasattr(store, "chat_info"):
+                        try:
+                            info = store.chat_info(cid)
+                            if isinstance(info, dict):
+                                peer_username = str(info.get("peer_username") or "").strip()
+                        except Exception:
+                            pass
+                msg = Message(
+                    id=mid,
+                    chat_id=cid,
+                    author=str(getattr(self, "username", "") or ""),
+                    author_id=str(getattr(self, "public_id", "") or ""),
+                    text=str(text or ""),
+                    type=MessageTypes.NON_SYSTEM,
+                    images=[],
+                    is_outgoing=True,
+                    source="bot",
+                    peer_username=peer_username,
+                    created_ts=int(time.time()),
+                )
+                try:
+                    tg_ui.notify_outgoing_message(msg)
+                except Exception as exc:
+                    log.debug("notify_outgoing_message(bot, %s) err: %s", cid, exc)
+        return res
 
     def deliver(self, chat_id: Any, text: str, order_id: str | None = None, author: Any = None) -> dict:
         result = self.send_message(chat_id, text, author)
@@ -2111,7 +2284,48 @@ class Runtime:
                     continue
                 author = raw.get("authorPublicId")
                 if author == self.cardinal.public_id:
-                    self.cardinal.store.mark_message_seen(mid, cid)
+                    if after is None:
+                        msg_ts = _parse_iso_ts(raw.get("createdAt"))
+                        if msg_ts is not None:
+                            if warmup_ts > 0 and msg_ts < warmup_ts:
+                                self.cardinal.store.mark_message_seen(mid, cid)
+                                continue
+                        elif idx < unparseable_cutoff:
+                            self.cardinal.store.mark_message_seen(mid, cid)
+                            continue
+                    if not self.cardinal.store.mark_message_seen(mid, cid):
+                        continue
+                    content = str(raw.get("content") or "")
+                    consume_fn = getattr(self.cardinal, "consume_sent_origin", None)
+                    origin = consume_fn(mid, cid, content) if callable(consume_fn) else None
+                    message = message_from_api(raw, chat, peer, self.cardinal.public_id)
+                    message.source = origin or "web"
+                    if hasattr(self.cardinal.store, "record_chat_message"):
+                        try:
+                            self.cardinal.store.record_chat_message(
+                                message.id or str(mid),
+                                cid,
+                                author_id=message.author_id,
+                                author_name=message.author or str(getattr(self.cardinal, "username", "") or ""),
+                                direction="out",
+                                source=message.source,
+                                content=message.text,
+                                images=message.images,
+                                created_ts=message.created_ts,
+                            )
+                        except Exception as exc:
+                            log.debug("record_chat_message(out, %s) err: %s", cid, exc)
+                    # CRITICAL: NEVER dispatch BIND_TO_NEW_MESSAGE or features.handle_message for outgoing messages.
+                    if origin is None:
+                        tg_ui = getattr(self.cardinal, "tg_ui", None)
+                        if tg_ui is not None and hasattr(tg_ui, "notify_outgoing_message"):
+                            try:
+                                self._run_feature_bounded(
+                                    f"tg_ui.notify_outgoing_message({cid})",
+                                    lambda _m=message, _c=chat: tg_ui.notify_outgoing_message(_m, chat=_c),
+                                )
+                            except Exception as exc:
+                                log.warning("tg_ui.notify_outgoing_message(%s) error: %s", cid, exc)
                     continue
 
                 if after is None:
@@ -2127,6 +2341,21 @@ class Runtime:
                 if not self.cardinal.store.mark_message_seen(mid, cid):
                     continue
                 message = message_from_api(raw, chat, peer, self.cardinal.public_id)
+                if hasattr(self.cardinal.store, "record_chat_message"):
+                    try:
+                        self.cardinal.store.record_chat_message(
+                            message.id or str(mid),
+                            cid,
+                            author_id=message.author_id,
+                            author_name=message.author,
+                            direction="in",
+                            source=message.source,
+                            content=message.text,
+                            images=message.images,
+                            created_ts=message.created_ts,
+                        )
+                    except Exception as exc:
+                        log.debug("record_chat_message(in, %s) err: %s", cid, exc)
                 log.info("сообщение в %s от %s: %s", cid, message.author or message.author_id, message.text[:60])
                 dispatched += self.host.dispatch("BIND_TO_NEW_MESSAGE", NewMessageEvent(message))
                 try:

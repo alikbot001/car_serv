@@ -120,12 +120,14 @@ class AutoScreensMixin:
         from telebot.types import InlineKeyboardMarkup
 
         nm = self._flag("notify_messages")
+        nmo = self._flag("notify_outgoing_messages")
         no = self._flag("notify_orders")
         nr = self._flag("notify_reviews")
         ne = self._flag("notify_errors")
 
         ntf_kv = rich_kv_table([
             ("💬 Сообщения", "🟢" if nm else "🔴"),
+            ("📤 Ответы бота/сайта", "🟢" if nmo else "🔴"),
             ("🛒 Заказы", "🟢" if no else "🔴"),
             ("⭐ Отзывы", "🟢" if nr else "🔴"),
             ("⚠️ Ошибки", "🟢" if ne else "🔴"),
@@ -135,6 +137,13 @@ class AutoScreensMixin:
         kb.add(
             _btn(f"{'🟢' if nm else '🔴'} Сообщения", "sc:tg:nm"),
             _btn(f"{'🟢' if no else '🔴'} Заказы", "sc:tg:no"),
+        )
+        kb.row(
+            _btn(
+                f"{'🟢' if nmo else '🔴'} Ответы бота/сайта",
+                "sc:tg:nmo",
+                style="success" if nmo else "default",
+            )
         )
         kb.add(
             _btn(f"{'🟢' if nr else '🔴'} Отзывы", "sc:tg:nr"),
@@ -219,7 +228,7 @@ class AutoScreensMixin:
                 text, kb = self.reviews_cfg_text_and_kb()
             elif short == "aresp":
                 text, kb = self.rules_text_and_kb(self._rules_page)
-            elif short in ("nm", "no", "nr", "ne"):
+            elif short in ("nm", "nmo", "no", "nr", "ne"):
                 text, kb = self.ntf_text_and_kb()
             else:
                 text, kb = self.cfg_text_and_kb()

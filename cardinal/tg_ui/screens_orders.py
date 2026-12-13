@@ -1,11 +1,18 @@
 """Экраны заказов, подтверждений/возвратов и живых чатов Starvell Cardinal."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import io
 import logging
 import math
-from typing import Any
+import sys
+from typing import Any, Callable
 
+from cardinal.api.web_client import fetch_chat_image
+from cardinal.core.compat import extract_message_image_urls
 from cardinal.core.errors import format_user_error
+from cardinal.tg_ui import kit as starvell_ui_kit
 from cardinal.tg_ui.kit import (
     _CHATS_PER_PAGE,
     _FALLBACK_CACHE_LOCK,
@@ -13,10 +20,12 @@ from cardinal.tg_ui.kit import (
     _esc,
     _fmt_price_rub,
     _trim_text,
+    _truncate_html,
     period_cutoffs,
     rich_data_table,
     rich_divider,
     rich_kv_table,
+    strip_markup_styles,
 )
 
 log = logging.getLogger("starvell.tg_ui.orders")
@@ -24,6 +33,245 @@ log = logging.getLogger("starvell.tg_ui.orders")
 
 class OrdersScreensMixin:
     """Миксин экранов заказов (orders), 2-шаговых действий по заказам и живых чатов (chats)."""
+
+    def _send_chat_message_from_tg(self, chat_id: str, body: str) -> Any:
+        send_fn = getattr(self.cardinal, "send_message", None)
+        if callable(send_fn):
+            try:
+                return send_fn(chat_id, body, _source="tg")
+            except TypeError:
+                return send_fn(chat_id, body)
+        return self.cardinal.api.send_message(chat_id, body)
+
+    def _submit_media_task(self, fn: Callable[[], None]) -> bool:
+        host = getattr(self.cardinal, "host", None)
+        async_dispatch = getattr(host, "async_dispatch", True) if host is not None else True
+        if not async_dispatch:
+            try:
+                fn()
+            except Exception as exc:
+                log.debug("sync media task error: %s", exc)
+            return True
+
+        with self._media_lock:
+            if self._bg_stop.is_set():
+                return False
+            if self._media_inflight >= self._media_max_inflight:
+                return False
+            if self._media_pool is None:
+                self._media_pool = ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="sv-tg-media",
+                )
+            pool = self._media_pool
+            self._media_inflight += 1
+
+        def _wrapped() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                log.debug("media worker task error: %s", exc)
+            finally:
+                with self._media_lock:
+                    self._media_inflight = max(0, self._media_inflight - 1)
+
+        try:
+            pool.submit(_wrapped)
+            return True
+        except Exception as exc:
+            with self._media_lock:
+                self._media_inflight = max(0, self._media_inflight - 1)
+            log.debug("media worker submit error: %s", exc)
+            return False
+
+    def _safe_send_photo(
+        self,
+        chat_id: int,
+        raw_bytes: bytes,
+        ext: str,
+        caption: str = "",
+        reply_markup: Any = None,
+        *,
+        is_gif: bool = False,
+    ) -> Any:
+        if self._is_headless():
+            return None
+        safe_ext = (ext or "jpg").strip().lstrip(".") or "jpg"
+        safe_caption = _truncate_html(caption, 1024) if caption else None
+
+        def _make_bio() -> io.BytesIO:
+            buf = io.BytesIO(raw_bytes)
+            buf.name = f"starvell_chat.{safe_ext}"
+            return buf
+
+        def _send_doc(markup: Any) -> Any:
+            send_doc_fn = getattr(self.bot, "send_document", None)
+            if not callable(send_doc_fn):
+                raise RuntimeError("bot.send_document unavailable")
+            try:
+                return send_doc_fn(
+                    chat_id,
+                    _make_bio(),
+                    caption=safe_caption,
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                )
+            except Exception as doc_exc:
+                err_low = str(doc_exc).lower()
+                if markup is not None and starvell_ui_kit._is_style_rejection(err_low):
+                    return send_doc_fn(
+                        chat_id,
+                        _make_bio(),
+                        caption=safe_caption,
+                        reply_markup=strip_markup_styles(markup, strip_copy_text="copy_text" in err_low),
+                        parse_mode="HTML",
+                    )
+                raise
+
+        send_photo_fn = getattr(self.bot, "send_photo", None)
+        if is_gif or not callable(send_photo_fn):
+            return _send_doc(reply_markup)
+
+        try:
+            return send_photo_fn(
+                chat_id,
+                _make_bio(),
+                caption=safe_caption,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if reply_markup is not None and starvell_ui_kit._is_style_rejection(err_low):
+                stripped = strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low)
+                try:
+                    return send_photo_fn(
+                        chat_id,
+                        _make_bio(),
+                        caption=safe_caption,
+                        reply_markup=stripped,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    return _send_doc(stripped)
+            return _send_doc(reply_markup)
+
+    def _send_chat_photo_to_admin(
+        self,
+        uid: int,
+        url: str,
+        *,
+        caption: str = "",
+        reply_markup: Any = None,
+        sv_chat_id: str = "",
+    ) -> bool:
+        if self._is_headless() or not url:
+            return False
+        web = getattr(self.cardinal, "web", None)
+        sess = getattr(web, "http", None) if web is not None else None
+        ctrl_mod = sys.modules.get("cardinal.tg_ui.controller")
+        fetch_fn = getattr(ctrl_mod, "fetch_chat_image", fetch_chat_image)
+        try:
+            fetched = fetch_fn(url, session=sess)
+        except Exception as exc:
+            log.debug("fetch_chat_image(%s) err: %s", str(url)[:120], exc)
+            return False
+        if not fetched:
+            return False
+        raw_bytes, mime, ext = fetched
+        is_gif = (mime == "image/gif" or ext == "gif")
+        try:
+            sent = self._safe_send_photo(
+                uid,
+                raw_bytes,
+                ext,
+                caption=caption,
+                reply_markup=reply_markup,
+                is_gif=is_gif,
+            )
+            msg_id = getattr(sent, "message_id", None)
+            if sv_chat_id and msg_id is not None:
+                self.store.save_tg_msg_link(uid, int(msg_id), sv_chat_id)
+            return True
+        except Exception as exc:
+            log.debug("_send_chat_photo_to_admin(%s) err: %s", uid, exc)
+            return False
+
+    def _deliver_chat_media_notification(
+        self,
+        *,
+        chat_id: str,
+        header: str,
+        raw_text: str,
+        imgs: list[str],
+        kb: Any,
+        extra_caption_prefix: str,
+        log_tag: str,
+    ) -> None:
+        admin_ids = list(self._get_admin_ids())
+        if not imgs:
+            body_text = raw_text or "—"
+            text = f"{header}\n\n{_esc(_trim_text(body_text, 1500, single_line=False))}"
+            for uid in admin_ids:
+                try:
+                    sent = self._safe_send(uid, text, reply_markup=kb)
+                    msg_id = getattr(sent, "message_id", None)
+                    if msg_id is not None:
+                        self.store.save_tg_msg_link(uid, int(msg_id), chat_id)
+                except Exception as exc:
+                    log.debug("%s err: %s", log_tag, exc)
+            return
+
+        caption_1 = (
+            f"{header}\n\n{_esc(_trim_text(raw_text, 850, single_line=False))}"
+            if raw_text
+            else header
+        )
+        if raw_text:
+            fallback_text = (
+                f"{header}\n\n{_esc(_trim_text(raw_text, 1500, single_line=False))}"
+                "\n\n🖼 <i>Не удалось загрузить изображение</i>"
+            )
+        else:
+            fallback_text = f"{header}\n\n🖼 <i>Не удалось загрузить изображение</i>"
+
+        def _deliver_photos() -> None:
+            total = len(imgs)
+            for uid in admin_ids:
+                try:
+                    ok_first = self._send_chat_photo_to_admin(
+                        uid,
+                        imgs[0],
+                        caption=caption_1,
+                        reply_markup=kb,
+                        sv_chat_id=chat_id,
+                    )
+                    if ok_first:
+                        for idx, extra_url in enumerate(imgs[1:], start=2):
+                            self._send_chat_photo_to_admin(
+                                uid,
+                                extra_url,
+                                caption=f"{extra_caption_prefix} · фото {idx}/{total}",
+                                reply_markup=None,
+                                sv_chat_id=chat_id,
+                            )
+                    else:
+                        sent = self._safe_send(uid, fallback_text, reply_markup=kb)
+                        msg_id = getattr(sent, "message_id", None)
+                        if msg_id is not None:
+                            self.store.save_tg_msg_link(uid, int(msg_id), chat_id)
+                except Exception as exc:
+                    log.debug("%s photo err: %s", log_tag, exc)
+
+        if not self._submit_media_task(_deliver_photos):
+            for uid in admin_ids:
+                try:
+                    sent = self._safe_send(uid, fallback_text, reply_markup=kb)
+                    msg_id = getattr(sent, "message_id", None)
+                    if msg_id is not None:
+                        self.store.save_tg_msg_link(uid, int(msg_id), chat_id)
+                except Exception as exc:
+                    log.debug("%s fallback err: %s", log_tag, exc)
 
     def chats_text_and_kb(self, page: int = 0, refresh: bool = False) -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
@@ -64,6 +312,8 @@ class OrdersScreensMixin:
             snippet = ""
             if isinstance(last_msg, dict):
                 snippet = str(last_msg.get("content") or "").replace("\n", " ").strip()
+                if not snippet and extract_message_image_urls(last_msg):
+                    snippet = "🖼 Фото"
             elif isinstance(last_msg, str):
                 snippet = last_msg.replace("\n", " ").strip()
             snip_val = _esc(_trim_text(snippet, 36)) if snippet else "—"
@@ -104,6 +354,8 @@ class OrdersScreensMixin:
         my_id = self._my_public_id()
         in_bl = self.store.is_blacklisted(buyer_id=peer_id, username=peer_name)
 
+        raw_msgs: list[dict[str, Any]] = []
+        used_local_fallback = False
         try:
             res = self.cardinal.api.messages_list(chat_id, limit=15)
             if isinstance(res, dict):
@@ -120,27 +372,73 @@ class OrdersScreensMixin:
             else:
                 raw_msgs = []
         except Exception as exc:
-            raw_msgs = []
             log.warning("messages_list err: %s", exc)
+            if hasattr(self.store, "list_chat_messages"):
+                try:
+                    raw_msgs = self.store.list_chat_messages(chat_id, limit=15)
+                    used_local_fallback = True
+                except Exception as db_exc:
+                    log.debug("list_chat_messages fallback err: %s", db_exc)
+                    raw_msgs = []
 
-        if len(raw_msgs) >= 2:
+        if not used_local_fallback and len(raw_msgs) >= 2:
             t0 = str(raw_msgs[0].get("createdAt") or "")
             t1 = str(raw_msgs[-1].get("createdAt") or "")
             if t0 and t1 and t0 > t1:
                 raw_msgs = list(reversed(raw_msgs))
 
+        display_msgs = raw_msgs[-15:]
+        source_map: dict[str, str] = {}
+        if not used_local_fallback and hasattr(self.store, "chat_message_sources"):
+            mids = [str(m.get("id") or "").strip() for m in display_msgs if isinstance(m, dict) and m.get("id")]
+            if mids:
+                try:
+                    source_map = self.store.chat_message_sources(mids) or {}
+                except Exception as src_exc:
+                    log.debug("chat_message_sources err: %s", src_exc)
+
         msg_lines: list[str] = []
-        for m in raw_msgs[-15:]:
-            author_id = str(m.get("authorPublicId") or "")
-            is_sys = m.get("type") == "NOTIFICATION" or not author_id
+        recent_photos: list[str] = []
+        seen_photos: set[str] = set()
+
+        for m in display_msgs:
+            if not isinstance(m, dict):
+                continue
+            if used_local_fallback:
+                author_id = str(m.get("author_id") or "")
+                direction = str(m.get("direction") or "in").lower()
+                src_val = str(m.get("source") or "").lower()
+                is_sys = src_val == "system" or (direction != "out" and not author_id)
+                is_out = direction == "out" or (bool(my_id) and author_id == my_id)
+                imgs = [str(u).strip() for u in (m.get("images") or []) if isinstance(u, str) and u.strip()]
+                author_fallback = str(m.get("author_name") or "")
+            else:
+                mid_str = str(m.get("id") or "").strip()
+                author_id = str(m.get("authorPublicId") or "")
+                is_sys = m.get("type") == "NOTIFICATION" or not author_id
+                is_out = bool(my_id) and author_id == my_id
+                src_val = str(source_map.get(mid_str) or ("web" if is_out else "buyer")).lower()
+                imgs = extract_message_image_urls(m)
+                author_fallback = ""
+
             if is_sys:
                 who = "⚙️ Система"
-            elif my_id and author_id == my_id:
-                who = "Вы"
+            elif is_out:
+                if src_val == "bot":
+                    who = "🤖 Бот"
+                elif src_val == "tg":
+                    who = "📱 Вы (TG)"
+                else:
+                    who = "🌐 Вы (Starvell)"
             else:
-                who = peer_name or "Покупатель"
+                who = f"👤 {peer_name or author_fallback or 'Покупатель'}"
+
+            for img_url in imgs:
+                if img_url not in seen_photos:
+                    seen_photos.add(img_url)
+                    recent_photos.append(img_url)
+
             content = str(m.get("content") or "").strip()
-            imgs = m.get("images") or []
             if not content and imgs:
                 content = "[изображение]"
             elif imgs:
@@ -148,6 +446,19 @@ class OrdersScreensMixin:
             if not content:
                 content = "—"
             msg_lines.append(f"<b>{_esc(who)}:</b> {_esc(_trim_text(content, 240, single_line=False))}")
+
+        with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+            img_cache = getattr(self, "_chat_images_cache", None)
+            if img_cache is None:
+                img_cache = OrderedDict()
+                self._chat_images_cache = img_cache
+            if recent_photos:
+                img_cache[chat_id] = (display_name, list(recent_photos))
+                img_cache.move_to_end(chat_id)
+                while len(img_cache) > 64:
+                    img_cache.popitem(last=False)
+            else:
+                img_cache.pop(chat_id, None)
 
         bl_badge = " · 🚫 <b>В ЧС</b>" if in_bl else ""
         header = f"💬 <b>{_esc(display_name)}</b>{bl_badge}"
@@ -164,6 +475,8 @@ class OrdersScreensMixin:
             _btn("💬 Ответить", f"sc:cr:{sid}", style="primary"),
             _btn("🔄 Обновить", f"sc:ch:{sid}"),
         )
+        if recent_photos:
+            kb.row(_btn(f"🖼 Фото ({len(recent_photos)})", f"sc:chimg:{sid}"))
         kb.add(
             _btn("✅ Прочитано", f"sc:cread:{sid}"),
             _btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"),
@@ -294,6 +607,94 @@ class OrdersScreensMixin:
                 msg_id=mid,
                 call_id=call.id,
             )
+            return True
+
+        if data.startswith("sc:chimg:"):
+            try:
+                sid = int(data.split(":", 2)[2])
+            except ValueError:
+                self._safe_answer(call.id, "⚠️ Неверный чат")
+                return True
+            chat_id = self.store.chat_id_by_short(sid)
+            if not chat_id:
+                self._safe_answer(call.id, "⚠️ Чат не найден")
+                return True
+
+            media_lock = getattr(self, "_media_lock", None) or _FALLBACK_CACHE_LOCK
+            inflight_key = (int(cid), int(sid))
+            with media_lock:
+                chimg_set = getattr(self, "_chimg_inflight", None)
+                if chimg_set is None:
+                    chimg_set = set()
+                    self._chimg_inflight = chimg_set
+                if inflight_key in chimg_set:
+                    self._safe_answer(call.id, "⏳ Фото уже загружаются…")
+                    return True
+
+            cached_entry = None
+            with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                img_cache = getattr(self, "_chat_images_cache", None)
+                if img_cache is not None:
+                    cached_entry = img_cache.get(chat_id)
+
+            if cached_entry is not None:
+                display_name, cached_urls = cached_entry
+                photos = list(cached_urls)
+            else:
+                _, peer_name = self._chat_peer_info(None, chat_id)
+                display_name = peer_name or f"Чат #{sid}"
+                photos = []
+                if hasattr(self.store, "list_chat_messages"):
+                    try:
+                        seen_u: set[str] = set()
+                        for row in self.store.list_chat_messages(chat_id, limit=15):
+                            for u in (row.get("images") or []):
+                                if isinstance(u, str) and u.strip() and u not in seen_u:
+                                    seen_u.add(u)
+                                    photos.append(u)
+                    except Exception:
+                        photos = []
+
+            if not photos:
+                self._safe_answer(call.id, "🖼 В этом чате нет фото")
+                return True
+
+            self._safe_answer(call.id, "🖼 Загружаю фото…")
+            with media_lock:
+                self._chimg_inflight.add(inflight_key)
+
+            recent_5 = photos[-5:]
+
+            def _send_recent_photos() -> None:
+                try:
+                    total = len(recent_5)
+                    sent_any = False
+                    for idx, url in enumerate(recent_5, start=1):
+                        cap = f"🖼 <b>{_esc(display_name)}</b> · фото {idx}/{total}"
+                        if self._send_chat_photo_to_admin(
+                            cid,
+                            url,
+                            caption=cap,
+                            reply_markup=None,
+                            sv_chat_id=chat_id,
+                        ):
+                            sent_any = True
+                    if not sent_any:
+                        self._safe_send(
+                            cid,
+                            f"🖼 <b>{_esc(display_name)}</b>: <i>Не удалось загрузить изображения</i>",
+                        )
+                finally:
+                    with media_lock:
+                        self._chimg_inflight.discard(inflight_key)
+
+            if not self._submit_media_task(_send_recent_photos):
+                with media_lock:
+                    self._chimg_inflight.discard(inflight_key)
+                self._safe_send(
+                    cid,
+                    f"🖼 <b>{_esc(display_name)}</b>: <i>Очередь загрузки фото переполнена, попробуйте позже</i>",
+                )
             return True
 
         if data.startswith("sc:ch:"):
@@ -537,7 +938,7 @@ class OrdersScreensMixin:
                 if not body:
                     return
                 try:
-                    self.cardinal.api.send_message(chat_id, body)
+                    self._send_chat_message_from_tg(chat_id, body)
                     self._clear_state(msg.chat.id, uid)
                     text, kb = self.chat_view_text_and_kb(sid)
                     self._safe_reply(msg, "✅ Сообщение отправлено.")

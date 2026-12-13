@@ -14,11 +14,12 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from cardinal.core import updater as starvell_updater
 from cardinal.core.compat import DummyBot
-from cardinal.api.web_client import _is_login_redirect_url
+from cardinal.api.web_client import _is_login_redirect_url, fetch_chat_image
 from cardinal.core.errors import format_user_error
 from cardinal.core.paths import (
     ENV_PATH,
@@ -69,6 +70,7 @@ from cardinal.tg_ui.kit import (
     truncate_tg_html,
 )
 from cardinal.tg_ui.screens_auto import AutoScreensMixin
+from cardinal.tg_ui.screens_hold import HoldScreensMixin
 from cardinal.tg_ui.screens_lots import LotsScreensMixin
 from cardinal.tg_ui.screens_main import MainScreensMixin, _collect_system_metrics
 from cardinal.tg_ui.screens_orders import OrdersScreensMixin
@@ -99,6 +101,7 @@ __all__ = [
 
 class StarvellTGControl(
     MainScreensMixin,
+    HoldScreensMixin,
     LotsScreensMixin,
     OrdersScreensMixin,
     AutoScreensMixin,
@@ -136,6 +139,12 @@ class StarvellTGControl(
         self._bg_lock = threading.Lock()
         self._bg_stop = threading.Event()
         self._bg_started = False
+        self._media_lock = threading.Lock()
+        self._media_pool: ThreadPoolExecutor | None = None
+        self._media_inflight: int = 0
+        self._media_max_inflight: int = 16
+        self._chimg_inflight: set[tuple[int, int]] = set()
+        self._chat_images_cache: OrderedDict[str, tuple[str, list[str]]] = OrderedDict()
         self._answered_cbqs: OrderedDict[str, float] = OrderedDict()
         self._update_lock = threading.Lock()
         self._update_inflight = False
@@ -164,6 +173,7 @@ class StarvellTGControl(
             "auto_review_reply": "0",
             "auto_responder": "1",
             "notify_messages": "1",
+            "notify_outgoing_messages": "1",
             "notify_orders": "1",
             "notify_reviews": "1",
             "notify_errors": "1",
@@ -545,34 +555,77 @@ class StarvellTGControl(
         sid = self.store.chat_short_id(chat_id)
         author = str(getattr(message, "author", "") or "Покупатель")
         author_id = str(getattr(message, "author_id", "") or "")
-        msg_text = str(getattr(message, "text", "") or "").strip()
-        imgs = getattr(message, "images", None) or []
-        if not msg_text and imgs:
-            msg_text = "[изображение]"
-        elif not msg_text:
-            msg_text = "—"
+        raw_text = str(getattr(message, "text", "") or "").strip()
+        imgs = [
+            str(u).strip()
+            for u in (getattr(message, "images", None) or [])
+            if isinstance(u, str) and u.strip()
+        ][:5]
 
         in_bl = self.store.is_blacklisted(buyer_id=author_id, username=author)
         bl_badge = " · 🚫 <b>В ЧС</b>" if in_bl else ""
-        text = (
-            f"💬 <b>Новое сообщение</b> · <code>{_esc(author)}</code>{bl_badge}\n\n"
-            f"{_esc(_trim_text(msg_text, 1500, single_line=False))}"
-        )
+        header = f"💬 <b>Новое сообщение</b> · <code>{_esc(author)}</code>{bl_badge}"
         kb = InlineKeyboardMarkup(row_width=3)
         kb.row(
             _btn("💬 Ответ", f"sc:cr:{sid}", style="primary"),
             _btn("📜 Чат", f"sc:ch:{sid}"),
             _btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"),
         )
+        self._deliver_chat_media_notification(
+            chat_id=chat_id,
+            header=header,
+            raw_text=raw_text,
+            imgs=imgs,
+            kb=kb,
+            extra_caption_prefix=f"🖼 <code>{_esc(author)}</code>",
+            log_tag="notify_new_message",
+        )
 
-        for uid in list(self._get_admin_ids()):
-            try:
-                sent = self._safe_send(uid, text, reply_markup=kb)
-                msg_id = getattr(sent, "message_id", None)
-                if msg_id is not None:
-                    self.store.save_tg_msg_link(uid, int(msg_id), chat_id)
-            except Exception as exc:
-                log.debug("notify_new_message err: %s", exc)
+    def notify_outgoing_message(self, message: Any, chat: Any = None) -> None:
+        if (
+            self._is_headless()
+            or not self._flag("notify_messages")
+            or not self._flag("notify_outgoing_messages")
+        ):
+            return
+        source = str(getattr(message, "source", "") or "").strip().lower()
+        if source not in ("bot", "web"):
+            return
+        from telebot.types import InlineKeyboardMarkup
+
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        if not chat_id:
+            return
+        sid = self.store.chat_short_id(chat_id)
+        peer = str(getattr(message, "peer_username", "") or "").strip()
+        if not peer:
+            _, peer = self._chat_peer_info(chat if isinstance(chat, dict) else None, chat_id)
+        peer_label = peer or f"Чат #{sid}"
+        header = (
+            f"🤖 <b>Бот ответил</b> → <code>{_esc(peer_label)}</code>"
+            if source == "bot"
+            else f"🌐 <b>Вы (Starvell)</b> → <code>{_esc(peer_label)}</code>"
+        )
+        raw_text = str(getattr(message, "text", "") or "").strip()
+        imgs = [
+            str(u).strip()
+            for u in (getattr(message, "images", None) or [])
+            if isinstance(u, str) and u.strip()
+        ][:5]
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.row(
+            _btn("💬 Ответ", f"sc:cr:{sid}", style="primary"),
+            _btn("📜 Чат", f"sc:ch:{sid}"),
+        )
+        self._deliver_chat_media_notification(
+            chat_id=chat_id,
+            header=header,
+            raw_text=raw_text,
+            imgs=imgs,
+            kb=kb,
+            extra_caption_prefix=f"🖼 → <code>{_esc(peer_label)}</code>",
+            log_tag="notify_outgoing_message",
+        )
 
     def notify_new_order(self, order: Any) -> None:
         if self._is_headless() or not self._flag("notify_orders"):
@@ -756,6 +809,7 @@ class StarvellTGControl(
 
         cb_handlers = (
             self._handle_main_cb,
+            self._handle_hold_cb,
             self._handle_lots_cb,
             self._handle_orders_cb,
             self._handle_plugins_cb,
@@ -783,7 +837,7 @@ class StarvellTGControl(
             _is_fsm_enter = (
                 data.startswith("sc:cr:")
                 or data.startswith("sc:rev:e:")
-                or data in ("sc:padd", "sc:edit:ar", "sc:rule:add", "sc:bl:add", "sc:set:api", "sc:set:cookies")
+                or data in ("sc:padd", "sc:edit:ar", "sc:rule:add", "sc:bl:add", "sc:set:api", "sc:set:cookies", "sc:hold:calc")
             )
             if not _is_fsm_enter:
                 self._clear_state(cid, uid)
@@ -793,7 +847,7 @@ class StarvellTGControl(
                 "sc:sys", "sc:sys:r", "sc:offers", "sc:offers:r",
                 "sc:chats", "sc:chats:r", "sc:orders", "sc:orders:r",
             )
-            _slow_prefixes = ("sc:offers:p:", "sc:chats:p:", "sc:ch:", "sc:ot:", "sc:oc:ok:", "sc:or:ok:")
+            _slow_prefixes = ("sc:offers:p:", "sc:chats:p:", "sc:ch:", "sc:ot:", "sc:oc:ok:", "sc:or:ok:", "sc:hold:")
             if data in _slow_exact or data.startswith(_slow_prefixes):
                 self.safe_answer_cbq(call.id)
 
@@ -823,6 +877,7 @@ class StarvellTGControl(
         def _msg_state(m: Any) -> str:
             return self._get_state(m.chat.id, self._extract_user_id(m, m.chat.id)) or ""
 
+        self._register_hold_fsm(bot, _msg_state)
         self._register_plugins_fsm(bot, _msg_state)
         self._register_auto_fsm(bot, _msg_state)
         self._register_orders_fsm(bot, _msg_state)
@@ -852,7 +907,7 @@ class StarvellTGControl(
                 from telebot.types import InlineKeyboardMarkup
 
                 try:
-                    self.cardinal.api.send_message(sv_chat_id, body)
+                    self._send_chat_message_from_tg(sv_chat_id, body)
                     sid = self.store.chat_short_id(sv_chat_id)
                     kb = InlineKeyboardMarkup(row_width=1)
                     kb.add(_btn("📜 История", f"sc:ch:{sid}"))
@@ -966,6 +1021,23 @@ class StarvellTGControl(
         with self._bg_lock:
             self._bg_stop.set()
             self._bg_started = False
+        pool = None
+        media_lock = getattr(self, "_media_lock", None)
+        if media_lock is not None:
+            with media_lock:
+                pool = getattr(self, "_media_pool", None)
+                self._media_pool = None
+                self._media_inflight = 0
+                inflight_set = getattr(self, "_chimg_inflight", None)
+                if inflight_set is not None:
+                    inflight_set.clear()
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
+            except Exception:
+                pass
 
     def _bg_loop(self) -> None:
         while not self._bg_stop.is_set():

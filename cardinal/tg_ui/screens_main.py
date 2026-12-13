@@ -6,7 +6,6 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -27,116 +26,23 @@ from cardinal.tg_ui.kit import (
     rich_to_plain_html,
 )
 
+from cardinal.tg_ui.screens_hold import (
+    HOLD_SCHEDULE_MAX_DISPLAY,
+    _HOLD_ITEMS_PER_PAGE,
+    _format_hold_countdown,
+    _format_hold_release_dt,
+    _format_hold_schedule_block,
+    _parse_hold_target_rub,
+    _resolve_available_kopeks,
+    calculate_hold_target_date,
+)
+
 log = logging.getLogger("starvell.tg_ui.main")
 
 _CPU_SNAPSHOTS: dict[int, tuple[float, float]] = {}
 
 PROFILE_CAPTION_LIMIT = 1024
 PROFILE_TEXT_FALLBACK_LIMIT = 4096
-HOLD_SCHEDULE_MAX_DISPLAY = 5
-
-
-def _format_hold_countdown(remaining_sec: int) -> str:
-    """Форматирует оставшееся время до разморозки: '< 1 мин', '42 мин', '5 ч 12 м', '1 д 23 ч'."""
-    sec = max(0, int(remaining_sec))
-    if sec < 60:
-        return "< 1 мин"
-    if sec < 3600:
-        return f"{sec // 60} мин"
-    if sec < 86400:
-        hours, rem = divmod(sec, 3600)
-        mins = rem // 60
-        return f"{hours} ч {mins:02d} м" if mins > 0 else f"{hours} ч"
-    days, rem = divmod(sec, 86400)
-    hours = rem // 3600
-    return f"{days} д {hours} ч" if hours > 0 else f"{days} д"
-
-
-def _format_hold_release_dt(release_ts: float) -> str:
-    """Форматирует локальную дату/время разморозки в компактном виде 'DD.MM HH:MM'."""
-    try:
-        return datetime.fromtimestamp(float(release_ts)).astimezone().strftime("%d.%m %H:%M")
-    except (OSError, OverflowError, ValueError, TypeError):
-        return ""
-
-
-def _format_hold_schedule_block(
-    summary: dict[str, Any],
-    *,
-    max_items: int = HOLD_SCHEDULE_MAX_DISPLAY,
-    now_wall_ts: float | None = None,
-    rich: bool = False,
-) -> str:
-    """Собирает HTML-блок расписания разморозки холда для /profile (пустая строка, если блок не нужен)."""
-    schedule = summary.get("hold_schedule")
-    if not isinstance(schedule, dict):
-        return ""
-
-    held_raw = summary.get("held_kopeks")
-    held_val: int | None = None
-    if held_raw is not None and not isinstance(held_raw, bool):
-        try:
-            held_val = int(held_raw)
-        except (TypeError, ValueError):
-            held_val = None
-    if held_val is not None and held_val <= 0:
-        return ""
-
-    available = bool(schedule.get("available", False))
-    raw_items = schedule.get("items")
-    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
-    if held_val is None and (not available or not items):
-        return ""
-
-    sep = f"\n{rich_divider()}\n" if rich else "\n\n"
-    if not available:
-        source = str(schedule.get("source") or "").strip().lower()
-        if source == "unavailable":
-            return f"{sep}⏳ <i>Расписание холда доступно при подключённой веб-сессии</i>"
-        if source == "auth_expired":
-            return f"{sep}⏳ <i>Расписание холда недоступно: обновите веб-куки Starvell</i>"
-        return f"{sep}⏳ <i>Расписание холда временно недоступно</i>"
-    if not items:
-        return f"{sep}⏳ <i>Разморозка холда: активные транзакции не найдены</i>"
-
-    shown = items[: max(1, int(max_items))]
-    base_wall = float(now_wall_ts) if now_wall_ts is not None else time.time()
-    effective_now = base_wall + float(schedule.get("clock_offset_sec") or 0.0)
-
-    if rich:
-        table_rows: list[tuple[str, str, str]] = []
-        for item in shown:
-            amt_str = f"<b>{kopeks_to_rub(int(item.get('amount_kopeks') or 0)):.2f} ₽</b>"
-            rel_ts = float(item.get("release_ts") or 0.0)
-            rem_sec = max(0, int(rel_ts - effective_now))
-            table_rows.append((amt_str, _format_hold_release_dt(rel_ts) or "—", _esc(_format_hold_countdown(rem_sec))))
-        tbl = rich_data_table(("Сумма", "Дата", "Через"), table_rows, alignments=("left", "right", "right"))
-        tail = ""
-        if len(items) > len(shown):
-            rest = items[len(shown):]
-            rest_k = sum(int(i.get("amount_kopeks") or 0) for i in rest)
-            tail = f"\n<i>… и ещё {len(rest)} на <b>{kopeks_to_rub(rest_k):.2f} ₽</b></i>"
-        return f"{sep}⏳ <b>Разморозка холда</b>\n{tbl}{tail}"
-
-    lines: list[str] = []
-    for item in shown:
-        amount_str = f"{kopeks_to_rub(int(item.get('amount_kopeks') or 0)):.2f} ₽"
-        rel_ts = float(item.get("release_ts") or 0.0)
-        rem_sec = max(0, int(rel_ts - effective_now))
-        countdown_esc = _esc(_format_hold_countdown(rem_sec))
-        dt_str = _format_hold_release_dt(rel_ts)
-        raw_id = str(item.get("order_short_id") or "").strip()
-        id_part = f" · <code>#{_esc(_trim_text(raw_id, 24))}</code>" if raw_id else ""
-        if dt_str:
-            lines.append(f"• <b>{amount_str}</b> — {dt_str} (через {countdown_esc}){id_part}")
-        else:
-            lines.append(f"• <b>{amount_str}</b> (через {countdown_esc}){id_part}")
-    if len(items) > len(shown):
-        rest = items[len(shown):]
-        rest_kopeks = sum(int(i.get("amount_kopeks") or 0) for i in rest)
-        lines.append(f"… и ещё {len(rest)} на <b>{kopeks_to_rub(rest_kopeks):.2f} ₽</b>")
-    tag_open = "<blockquote expandable>" if len(lines) >= 3 else "<blockquote>"
-    return f"\n\n⏳ <b>Разморозка холда</b>\n{tag_open}" + "\n".join(lines) + "</blockquote>"
 
 def _collect_system_metrics(cardinal: Any) -> dict[str, Any]:
     """Собирает системные метрики процесса средствами стандартной библиотеки."""
@@ -766,7 +672,32 @@ class MainScreensMixin:
                     vis_budget = max(1, vis_budget // 2)
                     caption = _truncate_html(caption, vis_budget)
 
+        held_val: int | None = None
+        if held_k is not None and not isinstance(held_k, bool):
+            try:
+                held_val = int(held_k)
+            except (TypeError, ValueError):
+                held_val = None
+        hold_sched = summary.get("hold_schedule")
+        raw_hold_items = hold_sched.get("items") if isinstance(hold_sched, dict) else None
+        hold_items = [it for it in raw_hold_items if isinstance(it, dict)] if isinstance(raw_hold_items, list) else []
+        hold_count = (
+            len(hold_items)
+            if (
+                (held_val is None or held_val > 0)
+                and isinstance(hold_sched, dict)
+                and bool(hold_sched.get("available", False))
+                and hold_items
+            )
+            else 0
+        )
+
         kb = InlineKeyboardMarkup(row_width=2)
+        if hold_count > 0:
+            kb.row(
+                _btn(f"⏳ Весь холд ({hold_count})", "sc:hold:0", style="primary"),
+                _btn("🎯 Расчёт вывода", "sc:hold:calc"),
+            )
         kb.add(
             _btn("🛒 Заказы", "sc:orders", style="primary"),
             _btn("🔄 Обновить", "sc:profile:r"),
@@ -778,8 +709,34 @@ class MainScreensMixin:
         summary = self._collect_profile_summary(refresh=refresh)
         return self._format_profile_caption_and_kb(summary)
 
+    @staticmethod
+    def _build_profile_banner_rows(summary: dict[str, Any] | None) -> list[tuple[Any, ...]]:
+        if not isinstance(summary, dict):
+            return []
+        rows: list[tuple[Any, ...]] = []
+        rub_k = summary.get("rub_kopeks")
+        if rub_k is not None:
+            rows.append(("Баланс", f"{kopeks_to_rub(rub_k):.2f} ₽", "#4ADE80"))
+        rating = summary.get("rating")
+        reviews_count = summary.get("reviews_count")
+        if reviews_count is not None:
+            rc_int = max(0, int(reviews_count))
+            rc_str = f"{rc_int:,}".replace(",", " ") + ("+" if summary.get("reviews_truncated") else "")
+            if rc_int > 0 and rating is not None:
+                rows.append(("Рейтинг", f"{float(rating):.2f} ({rc_str})", "#E2C275"))
+            else:
+                rows.append(("Отзывы", rc_str))
+        completed_total = summary.get("completed_orders_total")
+        if completed_total is not None:
+            co_str = f"{max(0, int(completed_total)):,}".replace(",", " ") + (
+                "+" if summary.get("orders_truncated") else ""
+            )
+            rows.append(("Заказы", co_str))
+        return rows[:3]
+
     def profile_card_and_kb(self, refresh: bool = False) -> tuple[str, Any, bytes | None]:
         summary = self._collect_profile_summary(refresh=refresh)
+        self._last_profile_summary = summary
         caption, kb = self._format_profile_caption_and_kb(summary)
         avatar_bytes: bytes | None = None
         get_avatar = getattr(self.cardinal, "get_profile_avatar", None)
@@ -804,7 +761,37 @@ class MainScreensMixin:
         if self._is_headless():
             return
         caption_html, kb, avatar_bytes = self.profile_card_and_kb(refresh=refresh)
-        photo_bytes = avatar_bytes
+        summary = getattr(self, "_last_profile_summary", None)
+        if not isinstance(summary, dict):
+            summary = None
+
+        username = str((summary or {}).get("username") or getattr(self.cardinal, "username", "") or "Starvell")
+        has_api = bool(getattr(self.cardinal, "api", None))
+        has_web = bool(getattr(self.cardinal, "web", None))
+        if has_api and has_web:
+            badge_text, badge_tone = "В СЕТИ", "success"
+        elif has_api:
+            badge_text, badge_tone = "БАЗОВЫЙ РЕЖИМ", "warning"
+        else:
+            badge_text, badge_tone = "НЕ В СЕТИ", "danger"
+
+        banner_rows = self._build_profile_banner_rows(summary)
+        photo_bytes: bytes | None = None
+        render_profile_fn = getattr(_ui_kit, "render_profile_banner", None)
+        if callable(render_profile_fn):
+            try:
+                photo_bytes = render_profile_fn(
+                    avatar_bytes,
+                    username=username,
+                    badge_text=badge_text,
+                    badge_tone=badge_tone,
+                    bg_theme="accounts",
+                    rows=banner_rows,
+                )
+            except Exception as exc:
+                log.debug("profile render_profile_banner err: %s", exc)
+                photo_bytes = None
+
         if photo_bytes is None:
             render_fn = getattr(_ui_kit, "render_section_banner", None)
             if callable(render_fn):

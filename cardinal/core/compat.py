@@ -16,6 +16,7 @@ import threading
 import types
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 from cardinal.api.seller_api import kopeks_to_rub
 
@@ -113,6 +114,10 @@ class Message:
     text: str = ""
     type: Any = MessageTypes.NON_SYSTEM
     images: list = field(default_factory=list)
+    is_outgoing: bool = False
+    source: str = "buyer"
+    peer_username: str = ""
+    created_ts: int = 0
 
     @property
     def chat_name(self) -> str:
@@ -262,22 +267,180 @@ def order_from_api(item: dict, full: dict | None = None) -> Order:
     )
 
 
+_MSG_IMAGE_CONTAINER_KEYS: tuple[str, ...] = (
+    "images",
+    "attachments",
+    "files",
+    "media",
+    "image",
+    "imageUrl",
+    "image_url",
+)
+_MSG_IMAGE_DICT_KEYS: tuple[str, ...] = (
+    "url",
+    "originalUrl",
+    "original",
+    "src",
+    "fileUrl",
+    "imageUrl",
+    "image_url",
+    "large",
+    "medium",
+    "path",
+    "id",
+)
+_NON_IMAGE_TYPE_EXACT: frozenset[str] = frozenset({
+    "video",
+    "audio",
+    "voice",
+    "file",
+    "document",
+    "pdf",
+    "archive",
+    "text",
+    "application",
+})
+_NON_IMAGE_MIME_PREFIXES: tuple[str, ...] = (
+    "application/",
+    "video/",
+    "audio/",
+    "text/",
+    "font/",
+    "model/",
+    "multipart/",
+)
+
+
+def _normalize_message_image_url(raw_url: Any, *, allow_bare_id: bool = True) -> str:
+    if not isinstance(raw_url, str):
+        return ""
+    s = raw_url.strip()
+    if not s:
+        return ""
+    if s.startswith("//"):
+        s = "https:" + s
+    elif s.startswith("/"):
+        s = "https://starvell.com" + s
+    elif s.startswith("http://"):
+        try:
+            parsed = urlparse(s)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if host == "starvell.com" or host.endswith(".starvell.com"):
+                s = "https://" + s[len("http://"):]
+        except Exception:
+            pass
+    elif not s.startswith("https://"):
+        return ""
+    try:
+        parsed = urlparse(s)
+        if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.netloc:
+            return ""
+    except Exception:
+        return ""
+    return s
+
+
+def _is_explicit_non_image_item(item: dict[str, Any]) -> bool:
+    for mime_key in ("mimeType", "contentType", "mime_type", "content_type"):
+        val = item.get(mime_key)
+        if isinstance(val, str):
+            norm = val.split(";", 1)[0].strip().lower()
+            if norm and not norm.startswith("image/"):
+                return True
+    tval = item.get("type")
+    if isinstance(tval, str):
+        tnorm = tval.split(";", 1)[0].strip().lower()
+        if tnorm:
+            if tnorm in _NON_IMAGE_TYPE_EXACT:
+                return True
+            if any(tnorm.startswith(pref) for pref in _NON_IMAGE_MIME_PREFIXES):
+                return True
+    return False
+
+
+def _extract_url_from_image_item(item: Any, depth: int = 0) -> str:
+    if depth > 2 or item is None:
+        return ""
+    if isinstance(item, str):
+        return _normalize_message_image_url(item)
+    if isinstance(item, dict):
+        if _is_explicit_non_image_item(item):
+            return ""
+        for key in _MSG_IMAGE_DICT_KEYS:
+            if key not in item:
+                continue
+            val = item.get(key)
+            if isinstance(val, str):
+                norm = _normalize_message_image_url(val, allow_bare_id=(key != "id"))
+                if norm:
+                    return norm
+            elif isinstance(val, dict):
+                nested = _extract_url_from_image_item(val, depth=depth + 1)
+                if nested:
+                    return nested
+    return ""
+
+
+def extract_message_image_urls(raw: dict[str, Any] | None) -> list[str]:
+    """Безопасно извлекает и нормализует до 10 уникальных URL изображений из сырого сообщения Starvell."""
+    if not isinstance(raw, dict):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    try:
+        for key in _MSG_IMAGE_CONTAINER_KEYS:
+            if key not in raw:
+                continue
+            container = raw.get(key)
+            if container is None:
+                continue
+            items = container if isinstance(container, (list, tuple)) else [container]
+            for item in items:
+                url = _extract_url_from_image_item(item)
+                if url and url not in seen:
+                    seen.add(url)
+                    result.append(url)
+                    if len(result) >= 10:
+                        return result
+    except Exception:
+        return result
+    return result
+
+
 def message_from_api(raw: dict, chat: dict, peer: dict | None, my_public_id: str) -> Message:
-    author_id = _text(raw.get("authorPublicId"))
-    is_system = raw.get("type") == "NOTIFICATION" or not author_id
-    text = _text(raw.get("content"))
-    images = [img.get("url") for img in (raw.get("images") or []) if img.get("url")]
+    raw_d = raw if isinstance(raw, dict) else {}
+    chat_d = chat if isinstance(chat, dict) else {}
+    peer_d = peer if isinstance(peer, dict) else None
+    author_id = _text(raw_d.get("authorPublicId"))
+    is_system = raw_d.get("type") == "NOTIFICATION" or not author_id
+    is_outgoing = bool(my_public_id) and author_id == str(my_public_id)
+    text = _text(raw_d.get("content"))
+    images = extract_message_image_urls(raw_d)
+    peer_username = _text(peer_d.get("username")) if peer_d else ""
     username = ""
-    if peer and peer.get("publicId") == author_id:
-        username = _text(peer.get("username"))
+    if peer_d and peer_d.get("publicId") == author_id:
+        username = peer_username
+    elif is_outgoing:
+        username = _text(raw_d.get("authorUsername"))
+    if is_system:
+        source = "system"
+    elif is_outgoing:
+        source = "web"
+    else:
+        source = "buyer"
+    created_ts = parse_iso_ts(raw_d.get("createdAt") or raw_d.get("created_at"))
     return Message(
-        id=_text(raw.get("id")),
-        chat_id=_text(chat.get("id")),
+        id=_text(raw_d.get("id")),
+        chat_id=_text(chat_d.get("id")),
         author=username,
         author_id=author_id,
         text=text,
         type=MessageTypes.SYSTEM if is_system else MessageTypes.NON_SYSTEM,
         images=images,
+        is_outgoing=is_outgoing,
+        source=source,
+        peer_username=peer_username,
+        created_ts=created_ts,
     )
 
 

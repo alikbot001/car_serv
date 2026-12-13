@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -42,6 +43,7 @@ DESCRIPTION_MAX = 2500
 POST_PAYMENT_MAX = 800
 GOODS_INSTRUCTION_MAX = 1000
 IMAGE_MAX_BYTES = 5 * 1024 * 1024
+CHAT_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 AVATAR_MAX_DIMENSION = 8192
 AVATAR_MAX_PIXELS = 25_000_000
 
@@ -968,6 +970,191 @@ def fetch_avatar_image(
         return None
     except Exception as exc:
         log.debug("fetch_avatar_image error: %s", exc)
+        return None
+    finally:
+        if own_session is not None:
+            try:
+                own_session.close()
+            except Exception:
+                pass
+
+
+
+def _is_globally_routable_ip(ip_str: str) -> bool:
+    try:
+        clean = str(ip_str or "").split("%", 1)[0].strip()
+        if not clean:
+            return False
+        addr = ipaddress.ip_address(clean)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return bool(
+            addr.is_global
+            and not addr.is_private
+            and not addr.is_loopback
+            and not addr.is_link_local
+            and not addr.is_multicast
+            and not addr.is_reserved
+            and not addr.is_unspecified
+        )
+    except ValueError:
+        return False
+
+
+def _resolve_and_verify_host_ips(host: str, port: int = 443) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        if not _is_globally_routable_ip(str(sockaddr[0])):
+            return False
+    return True
+
+
+def is_allowed_chat_image_url(url: str) -> bool:
+    """Проверяет URL изображения чата против SSRF: HTTPS, порт 443, без логина/пароля, allowlist, без IP/localhost."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        port = parsed.port
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if port not in (None, 443):
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    if host in _AVATAR_ALLOWED_EXACT_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in _AVATAR_ALLOWED_HOST_SUFFIXES)
+
+
+def _detect_chat_image_magic(raw: bytes) -> tuple[str, str] | None:
+    if not raw:
+        return None
+    if raw.startswith(_JPEG_MAGIC):
+        return ("image/jpeg", "jpg")
+    if raw.startswith(_PNG_MAGIC):
+        return ("image/png", "png")
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ("image/webp", "webp")
+    if raw.startswith(_GIF_MAGIC):
+        return ("image/gif", "gif")
+    return None
+
+
+def fetch_chat_image(
+    url: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: tuple[float, float] = (5.0, 12.0),
+    max_bytes: int = CHAT_IMAGE_MAX_BYTES,
+    max_redirects: int = 3,
+) -> tuple[bytes, str, str] | None:
+    """Безопасно загружает изображение чата в память с SSRF/DNS-проверкой на каждом редиректе и magic-byte валидацией."""
+    cur_url = str(url or "").strip()
+    if not is_allowed_chat_image_url(cur_url):
+        log.debug("chat image URL rejected by SSRF allowlist: %r", cur_url[:160])
+        return None
+
+    own_session: requests.Session | None = None
+    try:
+        for _ in range(max(0, int(max_redirects)) + 1):
+            if not is_allowed_chat_image_url(cur_url):
+                log.debug("chat image URL rejected on hop: %r", cur_url[:160])
+                return None
+            parsed = urlparse(cur_url)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if not _resolve_and_verify_host_ips(host, 443):
+                log.debug("chat image DNS rejected (non-global IP): %r", host)
+                return None
+
+            if session is not None and _is_starvell_host(host):
+                http_client = session
+            else:
+                if own_session is None:
+                    own_session = requests.Session()
+                    own_session.headers.update({"User-Agent": UA, "Accept": "image/*,*/*;q=0.8"})
+                http_client = own_session
+
+            resp = http_client.get(
+                cur_url,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+            try:
+                status = int(getattr(resp, "status_code", 0) or 0)
+                headers = getattr(resp, "headers", None) or {}
+                if status in (301, 302, 303, 307, 308):
+                    loc = headers.get("Location") or headers.get("location")
+                    if not loc:
+                        return None
+                    next_url = urljoin(cur_url, str(loc).strip())
+                    if not is_allowed_chat_image_url(next_url):
+                        log.debug("chat image redirect rejected by SSRF allowlist: %r", next_url[:160])
+                        return None
+                    cur_url = next_url
+                    continue
+                if status != 200:
+                    return None
+
+                cl_raw = headers.get("Content-Length") or headers.get("content-length")
+                if cl_raw is not None:
+                    try:
+                        if int(str(cl_raw).strip()) > max_bytes:
+                            return None
+                    except ValueError:
+                        pass
+
+                chunks: list[bytes] = []
+                total = 0
+                iter_fn = getattr(resp, "iter_content", None)
+                if callable(iter_fn):
+                    for chunk in iter_fn(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                else:
+                    raw_bytes = bytes(getattr(resp, "content", b"") or b"")
+                    if len(raw_bytes) > max_bytes:
+                        return None
+
+                detected = _detect_chat_image_magic(raw_bytes)
+                if detected is None:
+                    return None
+                mime, ext = detected
+                return (raw_bytes, mime, ext)
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+        return None
+    except Exception as exc:
+        log.debug("fetch_chat_image error: %s", exc)
         return None
     finally:
         if own_session is not None:

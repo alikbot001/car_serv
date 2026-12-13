@@ -101,9 +101,21 @@ CREATE TABLE IF NOT EXISTS blacklist (
     reason     TEXT NOT NULL DEFAULT '',
     created_ts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id  TEXT PRIMARY KEY,
+    chat_id     TEXT NOT NULL,
+    author_id   TEXT NOT NULL DEFAULT '',
+    author_name TEXT NOT NULL DEFAULT '',
+    direction   TEXT NOT NULL DEFAULT 'in',
+    source      TEXT NOT NULL DEFAULT 'buyer',
+    content     TEXT NOT NULL DEFAULT '',
+    images_json TEXT NOT NULL DEFAULT '[]',
+    created_ts  INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS idx_seen_messages_chat ON seen_messages(chat_id, seen_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_chats_peer ON chats(peer_public_id, updated_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_order_short_ids_created ON order_short_ids(created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_ts ON chat_messages(chat_id, created_ts DESC);
 """
 
 
@@ -117,6 +129,7 @@ class Store:
         self._conns: list[sqlite3.Connection] = []
         self._conn_gen: int = 0
         self._tg_link_writes = 0
+        self._chat_msg_writes = 0
         with self._lock, self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -324,6 +337,113 @@ class Store:
                 (chat_id,),
             ).fetchone()
         return row["message_id"] if row else None
+
+    # ------------------------------------------------------- история сообщений
+    def record_chat_message(
+        self,
+        message_id: str,
+        chat_id: str,
+        *,
+        author_id: str = "",
+        author_name: str = "",
+        direction: str = "in",
+        source: str = "buyer",
+        content: str = "",
+        images: list[str] | tuple[str, ...] | None = None,
+        created_ts: int = 0,
+    ) -> None:
+        mid = str(message_id or "").strip()
+        cid = str(chat_id or "").strip()
+        if not mid or not cid:
+            return
+        dir_val = "out" if str(direction or "").strip().lower() == "out" else "in"
+        src_val = str(source or ("web" if dir_val == "out" else "buyer")).strip().lower()
+        if not src_val:
+            src_val = "web" if dir_val == "out" else "buyer"
+        img_list = [str(u).strip() for u in (images or []) if isinstance(u, str) and u.strip()]
+        imgs_json = json.dumps(img_list, ensure_ascii=False)
+        eff_ts = (
+            int(created_ts)
+            if created_ts and not isinstance(created_ts, bool) and int(created_ts) > 0
+            else int(time.time())
+        )
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "INSERT INTO chat_messages("
+                " message_id, chat_id, author_id, author_name, direction, source, content, images_json, created_ts"
+                ") VALUES(?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(message_id) DO UPDATE SET"
+                " chat_id = CASE WHEN excluded.chat_id != '' THEN excluded.chat_id ELSE chat_messages.chat_id END,"
+                " author_id = CASE WHEN excluded.author_id != '' THEN excluded.author_id ELSE chat_messages.author_id END,"
+                " author_name = CASE WHEN excluded.author_name != '' THEN excluded.author_name ELSE chat_messages.author_name END,"
+                " direction = CASE WHEN excluded.direction != '' THEN excluded.direction ELSE chat_messages.direction END,"
+                " source = CASE"
+                "   WHEN chat_messages.source IN ('bot', 'tg') AND excluded.source NOT IN ('bot', 'tg') THEN chat_messages.source"
+                "   WHEN excluded.source != '' THEN excluded.source"
+                "   ELSE chat_messages.source"
+                " END,"
+                " content = CASE WHEN excluded.content != '' THEN excluded.content ELSE chat_messages.content END,"
+                " images_json = CASE WHEN excluded.images_json != '[]' THEN excluded.images_json ELSE chat_messages.images_json END,"
+                " created_ts = CASE WHEN excluded.created_ts > 0 THEN excluded.created_ts ELSE chat_messages.created_ts END",
+                (
+                    mid,
+                    cid,
+                    str(author_id or ""),
+                    str(author_name or ""),
+                    dir_val,
+                    src_val,
+                    str(content or ""),
+                    imgs_json,
+                    eff_ts,
+                ),
+            )
+            self._chat_msg_writes += 1
+            if self._chat_msg_writes >= 100:
+                self._chat_msg_writes = 0
+                conn.execute(
+                    "DELETE FROM chat_messages WHERE rowid NOT IN ("
+                    " SELECT rowid FROM chat_messages ORDER BY created_ts DESC, rowid DESC LIMIT 5000"
+                    ")"
+                )
+
+    def list_chat_messages(self, chat_id: str, limit: int = 15) -> list[dict]:
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return []
+        lim = max(1, int(limit or 15))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT message_id, chat_id, author_id, author_name, direction, source, content, images_json, created_ts"
+                " FROM chat_messages WHERE chat_id=?"
+                " ORDER BY created_ts DESC, rowid DESC LIMIT ?",
+                (cid, lim),
+            ).fetchall()
+        out: list[dict] = []
+        for r in reversed(rows):
+            item = dict(r)
+            try:
+                parsed = json.loads(item.get("images_json") or "[]")
+                item["images"] = [str(u) for u in parsed if isinstance(u, str) and u.strip()] if isinstance(parsed, list) else []
+            except Exception:
+                item["images"] = []
+            out.append(item)
+        return out
+
+    def chat_message_sources(self, message_ids: list[str]) -> dict[str, str]:
+        mids = [str(m).strip() for m in (message_ids or []) if str(m or "").strip()]
+        if not mids:
+            return {}
+        out: dict[str, str] = {}
+        with self._lock, self._conn() as conn:
+            for i in range(0, len(mids), 500):
+                chunk = mids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT message_id, source FROM chat_messages WHERE message_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    out[str(r["message_id"])] = str(r["source"] or "")
+        return out
 
     # ------------------------------------------------------------------ чаты
     def save_chat(
