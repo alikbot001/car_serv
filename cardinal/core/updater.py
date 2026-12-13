@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from cardinal.core.paths import DEFAULT_VERSION, PROJECT_ROOT
 
@@ -62,9 +63,30 @@ OBSOLETE_V30_ROOT_FILES: frozenset[str] = frozenset({
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
 
 
+_ORIG_REQUESTS_GET = requests.get
+_HTTP_SESSION: requests.Session | None = None
+
+
+def _get_http_session() -> requests.Session:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _HTTP_SESSION = sess
+    return _HTTP_SESSION
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_http_session().get(url, **kwargs)
+
+
 def get_update_repo() -> str:
     """Возвращает репозиторий обновлений (owner/repo) с учётом STARVELL_UPDATE_REPO."""
-    raw = (os.environ.get("STARVELL_UPDATE_REPO") or "").strip().strip("/")
+    raw = (os.getenv("STARVELL_UPDATE_REPO", DEFAULT_UPDATE_REPO) or "").strip().strip("/")
     return raw or DEFAULT_UPDATE_REPO
 
 
@@ -274,7 +296,7 @@ def check_for_updates(root: Path, timeout: float = 10.0) -> dict[str, Any]:
     url = f"https://raw.githubusercontent.com/{repo}/main/version.json?t={int(time.time())}"
 
     try:
-        resp = requests.get(
+        resp = _http_get(
             url,
             timeout=timeout,
             headers={"User-Agent": USER_AGENT},
@@ -390,7 +412,7 @@ def apply_update(
         zip_path = Path(tmp_dir) / "update.zip"
         resp = None
         try:
-            resp = requests.get(
+            resp = _http_get(
                 zip_url,
                 timeout=timeout,
                 headers={"User-Agent": USER_AGENT},

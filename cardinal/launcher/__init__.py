@@ -1,4 +1,4 @@
-"""Пакет лаунчера и headless-диагностики Starvell Cardinal v3.1.0."""
+"""Пакет лаунчера и headless-диагностики Starvell Cardinal v3.3.5."""
 from __future__ import annotations
 
 from cardinal.launcher.diagnostics import (

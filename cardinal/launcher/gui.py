@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Нативный графический лаунчер и диагностический центр Starvell Cardinal v3.1.0.
+"""Нативный графический лаунчер и диагностический центр Starvell Cardinal v3.3.5.
 
 Возможности:
 - Работает на стандартной библиотеке Python (tkinter + ttk), без лишних зависимостей.
@@ -38,7 +38,6 @@ from cardinal.launcher.diagnostics import (
     APP_VERSION,
     MAX_LOG_LINES,
     RESTART_EXIT_CODE,
-    _CTRL_MULTILINE_RE,
     _CTRL_SINGLE_LINE_RE,
     _INVISIBLE_CHARS_RE,
     build_diagnostic_report,
@@ -245,7 +244,7 @@ def _attach_context_menu(
 
 
 class StarvellLauncherApp:
-    """Главное окно лаунчера Starvell Cardinal v3.1.0."""
+    """Главное окно лаунчера Starvell Cardinal v3.3.5."""
 
     def __init__(self, initial_tab: str = "auto", autostart: bool = True) -> None:
         import tkinter as tk

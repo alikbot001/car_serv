@@ -1,6 +1,7 @@
 """Веб-клиент Starvell (куки session/sid из .env): создание/удаление лотов, каталог категорий, мои лоты."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
@@ -1192,14 +1193,29 @@ class StarvellWeb:
         self.http.cookies.set("sid", self.sid_cookie, domain="starvell.com", secure=True)
         self._lock = threading.Lock()
         self._http_lock = threading.RLock()
-        self._category_cache: dict[int, tuple[float, dict[str, Any]]] = {}
-        self._category_not_found: dict[int, float] = {}
+        self._category_cache: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._category_cache_max: int = 512
+        self._category_not_found: OrderedDict[int, float] = OrderedDict()
+        self._category_not_found_max: int = 512
         self._games_cache: tuple[float, list[dict[str, Any]]] | None = None
-        self._game_cats_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-        self._detailed_offers_cache: dict[tuple[int, tuple[str, ...]], tuple[float, list[dict[str, Any]]]] = {}
+        self._game_cats_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._game_cats_cache_max: int = 256
+        self._detailed_offers_cache: OrderedDict[tuple[int, tuple[str, ...]], tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._detailed_offers_cache_max: int = 128
         self._detailed_offers_version: int = 0
         with _PRICE_DECIMALS_LOCK:
             self._category_price_max_decimals: dict[int, int] = dict(CATEGORY_PRICE_MAX_DECIMALS)
+
+    @staticmethod
+    def _lru_put(cache: dict[Any, Any], key: Any, value: Any, max_size: int) -> None:
+        cache[key] = value
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+            while len(cache) > max_size:
+                cache.popitem(last=False)
+        else:
+            while len(cache) > max_size:
+                cache.pop(next(iter(cache)), None)
 
     def _http_get(self, url: str, **kwargs: Any) -> requests.Response:
         with self._http_lock:
@@ -1661,6 +1677,7 @@ class StarvellWeb:
             with self._lock:
                 cached = self._game_cats_cache.get(slug_key)
                 if cached is not None and (now - cached[0]) < GAMES_CACHE_TTL:
+                    self._game_cats_cache.move_to_end(slug_key)
                     return copy.deepcopy(cached[1])
         pp = self._next_data(f"/{game_slug.lstrip('/')}")
         game = pp.get("game") or {}
@@ -1677,7 +1694,7 @@ class StarvellWeb:
             for c in cats
         ]
         with self._lock:
-            self._game_cats_cache[slug_key] = (time.monotonic(), copy.deepcopy(out))
+            self._lru_put(self._game_cats_cache, slug_key, (time.monotonic(), copy.deepcopy(out)), self._game_cats_cache_max)
         return out
 
     def get_category_form(self, category_id: int, force: bool = False) -> dict[str, Any]:
@@ -1687,9 +1704,11 @@ class StarvellWeb:
             with self._lock:
                 cached = self._category_cache.get(cid)
                 if cached is not None and (now - cached[0]) < CATEGORY_CACHE_TTL:
+                    self._category_cache.move_to_end(cid)
                     return copy.deepcopy(cached[1])
                 nf_ts = self._category_not_found.get(cid)
                 if nf_ts is not None and (now - nf_ts) < CATEGORY_NOT_FOUND_TTL:
+                    self._category_not_found.move_to_end(cid)
                     raise StarvellWebError(f"Категория {cid} не найдена (HTTP 404)", status=404)
         try:
             pp = self._next_data(f"/offers/add/{cid}")
@@ -1697,13 +1716,13 @@ class StarvellWeb:
             if exc.status == 404:
                 with self._lock:
                     self._category_cache.pop(cid, None)
-                    self._category_not_found[cid] = time.monotonic()
+                    self._lru_put(self._category_not_found, cid, time.monotonic(), self._category_not_found_max)
             raise
         cat = pp.get("category")
         if not cat:
             raise StarvellWebError(f"Категория {cid} не найдена или недоступна", status=404)
         with self._lock:
-            self._category_cache[cid] = (time.monotonic(), copy.deepcopy(cat))
+            self._lru_put(self._category_cache, cid, (time.monotonic(), copy.deepcopy(cat)), self._category_cache_max)
             self._category_not_found.pop(cid, None)
         return copy.deepcopy(cat)
 
@@ -1922,6 +1941,7 @@ class StarvellWeb:
                 now = time.monotonic()
                 cached = self._detailed_offers_cache.get(cache_key)
                 if cached is not None and (now - cached[0]) < DETAILED_OFFERS_CACHE_TTL:
+                    self._detailed_offers_cache.move_to_end(cache_key)
                     return copy.deepcopy(cached[1])
 
         has_sub_categories = True
@@ -2015,7 +2035,12 @@ class StarvellWeb:
 
         with self._lock:
             if self._detailed_offers_version == start_version:
-                self._detailed_offers_cache[cache_key] = (time.monotonic(), copy.deepcopy(results))
+                self._lru_put(
+                    self._detailed_offers_cache,
+                    cache_key,
+                    (time.monotonic(), copy.deepcopy(results)),
+                    self._detailed_offers_cache_max,
+                )
         return copy.deepcopy(results)
 
     def list_category_offers(

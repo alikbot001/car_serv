@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI рантайма Starvell Cardinal v3.1.0.
+"""CLI рантайма Starvell Cardinal v3.3.5.
 
     python main.py                               # запуск (с мастером настройки при первом запуске)
     python main.py --gui                         # графический лаунчер и просмотр ошибок (Windows/Desktop)
@@ -33,7 +33,7 @@ if str(_SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_ROOT))
 
 import cardinal  # noqa: E402, F401 — регистрирует legacy-алиасы starvell_*
-from cardinal.core.env import load_env as _load_env_file, mask_secret, update_env_file  # noqa: E402
+from cardinal.core.env import configure_logging, load_env as _load_env_file, mask_secret, update_env_file  # noqa: E402
 from cardinal.core.paths import (  # noqa: E402
     APP_VERSION,
     ENV_PATH,
@@ -585,10 +585,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_poll(args: argparse.Namespace) -> int:
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(level=logging.DEBUG if args.verbose else logging.INFO)
 
     env_file = ENV_PATH
     api_missing = not (os.environ.get("STARVELL_API_KEY") or "").strip()

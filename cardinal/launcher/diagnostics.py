@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from cardinal.core.env import load_env, mask_secret, parse_netscape_cookies
+from cardinal.core.env import load_env, mask_secret, parse_netscape_cookies, redact_secrets as _core_redact_secrets
 from cardinal.core.paths import APP_VERSION, ENV_PATH, PROJECT_ROOT as ROOT
 
 APP_TITLE = f"Starvell Cardinal v{APP_VERSION}"
@@ -41,21 +41,6 @@ __all__ = [
 _INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u200e\u200f\u2060\u00ad]")
 _CTRL_SINGLE_LINE_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CTRL_MULTILINE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-# Регулярные выражения для строгого скрытия секретов в диагностических отчётах
-_RE_STV_KEY = re.compile(r"\bstv_[A-Za-z0-9._-]{4,}\b")
-_RE_TG_BOT_URL_TOKEN = re.compile(r"(\bbot)(\d{6,15}:[A-Za-z0-9_-]{20,})")
-_RE_TG_TOKEN = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
-_RE_ENV_SECRET = re.compile(
-    r"(?i)\b(STARVELL_API_KEY|TG_BOT_TOKEN|STARVELL_SESSION|STARVELL_SID)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s;,]+)"
-)
-_RE_COOKIE_SECRET = re.compile(
-    r"(?i)\b(session|sid)\s*=\s*(\"[^\"]*\"|'[^']*'|[^;\s\r\n,'\"\)\]}]+)"
-)
-_RE_AUTH_HEADER = re.compile(r"(?i)((?:Authorization|X-API-Key)\s*:\s*(?:Bearer\s+)?)([^\s\r\n,\"']+)")
-_RE_JSON_SECRET = re.compile(
-    r'(?i)("(?:session|sid|session_cookie|sid_cookie|api_key|apiKey|token|tg_bot_token|starvell_api_key)"\s*:\s*")([^"]+)(")'
-)
 
 _ENV_PREFIX_MAP: dict[str, tuple[str, ...]] = {
     "STARVELL_API_KEY": ("STARVELL_API_KEY", "API_KEY"),
@@ -90,47 +75,26 @@ _WARN_PATTERNS = ("warning", "warn:", "⚠️", "предупреждение")
 _SUCCESS_PATTERNS = ("аккаунт:", "запущен", "✅", "готово!", "успешно")
 
 
+_DIAG_HTTP_SESSION: Any = None
+
+
+def _get_diag_http_session() -> Any:
+    global _DIAG_HTTP_SESSION
+    if _DIAG_HTTP_SESSION is None:
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _DIAG_HTTP_SESSION = sess
+    return _DIAG_HTTP_SESSION
+
+
 def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
     """Строго вырезает/маскирует все секреты (API-ключи Starvell, TG-токены, куки session/sid)."""
-    if not text:
-        return ""
-    out = str(text)
-
-    if extra_secrets:
-        unique_secrets = sorted(
-            {s.strip() for s in extra_secrets if isinstance(s, str) and len(s.strip()) >= 6},
-            key=len,
-            reverse=True,
-        )
-        for sec in unique_secrets:
-            if sec in out:
-                out = out.replace(sec, "[REDACTED]")
-
-    lines = out.splitlines(keepends=True)
-    cleaned_lines: list[str] = []
-    for line in lines:
-        if "\t" in line and "starvell.com" in line.lower():
-            ending = ""
-            body = line
-            if body.endswith("\r\n"):
-                ending, body = "\r\n", body[:-2]
-            elif body.endswith("\n"):
-                ending, body = "\n", body[:-1]
-            parts = body.split("\t")
-            if len(parts) >= 7 and parts[5].strip().lower() in ("session", "sid") and parts[6].strip():
-                parts[6] = "[REDACTED]"
-                line = "\t".join(parts) + ending
-        cleaned_lines.append(line)
-    out = "".join(cleaned_lines)
-
-    out = _RE_TG_BOT_URL_TOKEN.sub(r"\1[TG_TOKEN_REDACTED]", out)
-    out = _RE_TG_TOKEN.sub("[TG_TOKEN_REDACTED]", out)
-    out = _RE_STV_KEY.sub("stv_[REDACTED]", out)
-    out = _RE_ENV_SECRET.sub(r"\1=[REDACTED]", out)
-    out = _RE_COOKIE_SECRET.sub(r"\1=[REDACTED]", out)
-    out = _RE_AUTH_HEADER.sub(r"\1[REDACTED]", out)
-    out = _RE_JSON_SECRET.sub(r"\1[REDACTED]\3", out)
-    return out
+    return _core_redact_secrets(text, extra_secrets=extra_secrets)
 
 
 def _strip_wrapping_quotes(val: str) -> str:
@@ -387,7 +351,7 @@ def run_connection_checks(values: dict[str, str]) -> list[tuple[bool, str]]:
             try:
                 import requests
 
-                resp = requests.get(url, timeout=15)
+                resp = _get_diag_http_session().get(url, timeout=15)
                 data = resp.json()
             except ImportError:
                 req = urllib.request.Request(url, headers={"User-Agent": f"StarvellCardinal/{APP_VERSION}"})

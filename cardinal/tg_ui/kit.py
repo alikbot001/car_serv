@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Sequence
 
-from cardinal.core.env import mask_secret
+from cardinal.core.env import redact_secrets as _env_redact_secrets
 from cardinal.core.errors import format_user_error
 from cardinal.core.paths import APP_VERSION as STARVELL_VERSION, ASSETS_DIR as _ASSETS_DIR
 
@@ -4164,14 +4164,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 
 def _redact_secrets(text: str) -> str:
-    s = str(text or "")
-    for env_key in ("STARVELL_API_KEY", "STARVELL_SESSION", "STARVELL_SID", "TG_BOT_TOKEN"):
-        secret = (os.environ.get(env_key) or "").strip()
-        if len(secret) >= 6 and secret in s:
-            s = s.replace(secret, mask_secret(secret))
-    s = _BOT_URL_TOKEN_RE.sub("/bot***", s)
-    s = _SECRET_INLINE_RE.sub(lambda m: f"{m.group(1)}=***", s)
-    return s
+    return _env_redact_secrets(text)
 
 
 def _sanitize_pycompile_error(exc: Exception, display_name: str) -> str:

@@ -107,22 +107,7 @@ def restart_current_process() -> None:
     os.execv(sys.executable, cmd)
 
 
-def _parse_iso_ts_float(value: Any) -> float | None:
-    """Парсит ISO-8601 строку (например 2026-12-12T10:15:30.123Z) в epoch seconds (float)."""
-    if not value or not isinstance(value, str):
-        return None
-    s = value.strip()
-    if not s:
-        return None
-    try:
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return float(dt.timestamp())
-    except Exception:
-        return None
+from cardinal.api.web_client import _parse_iso_ts_float  # noqa: E402
 
 
 def _parse_iso_ts(value: Any) -> int | None:
@@ -686,7 +671,8 @@ class StarvellCardinal:
         self._stopped = False
         self.last_poll_ms: float = 0.0
         self._balance_cache: tuple[float, dict] | None = None
-        self._rate_cache: dict[str, tuple[float, dict]] = {}
+        self._rate_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+        self._rate_cache_max: int = 32
         self._chats_cache: tuple[float, list] | None = None
         self._orders_sync_lock = threading.Lock()
         self._orders_sync_ts: float = 0.0
@@ -847,10 +833,20 @@ class StarvellCardinal:
             with self._cache_lock:
                 cached = self._rate_cache.get(kind)
                 if cached is not None and now - cached[0] < ttl:
+                    if isinstance(self._rate_cache, OrderedDict):
+                        self._rate_cache.move_to_end(kind)
                     return dict(cached[1])
         data = self.api.exchange_rate(kind)
         with self._cache_lock:
             self._rate_cache[kind] = (time.monotonic(), dict(data))
+            max_sz = getattr(self, "_rate_cache_max", 32)
+            if isinstance(self._rate_cache, OrderedDict):
+                self._rate_cache.move_to_end(kind)
+                while len(self._rate_cache) > max_sz:
+                    self._rate_cache.popitem(last=False)
+            else:
+                while len(self._rate_cache) > max_sz:
+                    self._rate_cache.pop(next(iter(self._rate_cache)), None)
         return data
 
     def _record_order_meta(self, order: Order, fallback_status: str = "CREATED") -> None:
@@ -1722,8 +1718,8 @@ class StarvellCardinal:
         if self.web and hasattr(self.web, "invalidate_offers_cache"):
             try:
                 self.web.invalidate_offers_cache()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("sync_offer(%s) invalidate_offers_cache err: %s", offer_id, exc)
 
     def add_telegram_commands(self, plugin_uuid: str, commands: list[tuple[str, str, bool]] | Any = None, *args, **kwargs):
         if isinstance(commands, dict):

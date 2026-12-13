@@ -7,7 +7,7 @@ set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Starvell Cardinal v3.1.0 - Установка окружения Windows
+echo   Starvell Cardinal v3.3.5 - Установка окружения Windows
 echo ============================================================
 echo.
 

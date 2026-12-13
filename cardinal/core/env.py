@@ -1,15 +1,18 @@
 """Утилиты работы с .env, парсингом кук Starvell и маскированием секретов."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
 import tempfile
 import threading
 import time
+import traceback
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from cardinal.core.paths import ENV_PATH
+from cardinal.core.paths import ENV_PATH, STORAGE_DIR
 
 _TARGET_COOKIE_KEYS = {"session", "sid"}
 _ENV_KEY_MAP = {
@@ -261,21 +264,160 @@ def mask_secret(val: str) -> str:
         return "••••••••"
     return f"{s[:3]}••••{s[-4:]}"
 
-_SECRET_INLINE_RE = re.compile(
-    r"""(?i)\b(STARVELL_API_KEY|STARVELL_SESSION|STARVELL_SID|TG_BOT_TOKEN|api[_-]?key|session|sid|token)\s*[:=]\s*[^\s,;'"]+"""
-)
-_TG_TOKEN_RE = re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b")
+_BOT_URL_TOKEN_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]{8,}")
+_TG_BOT_URL_TOKEN_RE = re.compile(r"(\bbot)(\d{6,15}:[A-Za-z0-9_-]{20,})")
+_TG_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+_STV_KEY_RE = re.compile(r"\bstv_[A-Za-z0-9._-]{4,}\b")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_AUTH_HEADER_RE = re.compile(r"(?i)((?:Authorization|X-API-Key)\s*:\s*(?:Bearer\s+)?)([^\s\r\n,\"']+)")
+_JSON_SECRET_RE = re.compile(
+    r'(?i)("(?:session|sid|session_cookie|sid_cookie|api_key|apiKey|token|tg_bot_token|starvell_api_key)"\s*:\s*")([^"]+)(")'
+)
+_SECRET_INLINE_RE = re.compile(
+    r"""(?i)\b(STARVELL_API_KEY|STARVELL_SESSION|STARVELL_SID|TG_BOT_TOKEN|api[_-]?key|session|sid|token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;'"\)\]}]+)"""
+)
+
+_LOG_CONFIG_LOCK = threading.Lock()
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
-def redact_secrets(text: str) -> str:
+def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
     """Маскирует секретные значения (ключи API, куки, токены) в произвольной строке."""
-    s = str(text or "")
+    if not text:
+        return ""
+    s = str(text)
+
+    if extra_secrets:
+        unique_secrets = sorted(
+            {sec.strip() for sec in extra_secrets if isinstance(sec, str) and len(sec.strip()) >= 6},
+            key=len,
+            reverse=True,
+        )
+        for sec in unique_secrets:
+            if sec in s:
+                s = s.replace(sec, "[REDACTED]")
+
+    if "\t" in s and "starvell.com" in s.lower():
+        cleaned_lines: list[str] = []
+        for line in s.splitlines(keepends=True):
+            if "\t" in line and "starvell.com" in line.lower():
+                ending = ""
+                body = line
+                if body.endswith("\r\n"):
+                    ending, body = "\r\n", body[:-2]
+                elif body.endswith("\n"):
+                    ending, body = "\n", body[:-1]
+                parts = body.split("\t")
+                if len(parts) >= 7 and parts[5].strip().lower() in ("session", "sid") and parts[6].strip():
+                    parts[6] = "[REDACTED]"
+                    line = "\t".join(parts) + ending
+            cleaned_lines.append(line)
+        s = "".join(cleaned_lines)
+
     for env_key in ("STARVELL_API_KEY", "STARVELL_SESSION", "STARVELL_SID", "TG_BOT_TOKEN"):
         secret = (os.environ.get(env_key) or "").strip()
         if len(secret) >= 6 and secret in s:
             s = s.replace(secret, mask_secret(secret))
+
+    s = _BOT_URL_TOKEN_RE.sub("/bot***", s)
+    s = _TG_BOT_URL_TOKEN_RE.sub(r"\1***", s)
     s = _TG_TOKEN_RE.sub("***TG_TOKEN***", s)
+    s = _STV_KEY_RE.sub("stv_***", s)
     s = _BEARER_RE.sub(r"\1***", s)
+    s = _AUTH_HEADER_RE.sub(r"\1***", s)
+    s = _JSON_SECRET_RE.sub(r"\1***\3", s)
     s = _SECRET_INLINE_RE.sub(lambda m: f"{m.group(1)}=***", s)
     return s
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Фильтр логирования, автоматически маскирующий секреты во всех записях лога."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = redact_secrets(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = None
+        except Exception:
+            if isinstance(record.msg, str):
+                record.msg = redact_secrets(record.msg)
+        if record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
+        elif record.exc_info:
+            try:
+                exc_str = "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
+                redacted_exc = redact_secrets(exc_str)
+                if redacted_exc != exc_str:
+                    record.exc_text = redacted_exc
+            except Exception:
+                pass
+        return True
+
+
+def configure_logging(log_file: Path | None = None, level: int = logging.INFO) -> logging.Logger:
+    """Настраивает RotatingFileHandler (5 МБ x 5), StreamHandler и глобальный SecretRedactingFilter."""
+    target_log = Path(log_file) if log_file is not None else (STORAGE_DIR / "logs" / "cardinal.log")
+    resolved_log = str(target_log.resolve())
+
+    with _LOG_CONFIG_LOCK:
+        root = logging.getLogger()
+        root.setLevel(level)
+        formatter = logging.Formatter(_LOG_FORMAT)
+
+        redacting_filter = next(
+            (f for f in root.filters if isinstance(f, SecretRedactingFilter)),
+            None,
+        )
+        if redacting_filter is None:
+            redacting_filter = SecretRedactingFilter()
+            root.addFilter(redacting_filter)
+
+        existing_file_handler: RotatingFileHandler | None = None
+        existing_stream_handler: logging.StreamHandler | None = None
+        for h in list(root.handlers):
+            if getattr(h, "_starvell_managed_file", False):
+                if getattr(h, "_starvell_log_path", None) == resolved_log:
+                    existing_file_handler = h  # type: ignore[assignment]
+                else:
+                    root.removeHandler(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+            elif getattr(h, "_starvell_managed_stream", False):
+                existing_stream_handler = h
+
+        if existing_file_handler is None:
+            try:
+                target_log.parent.mkdir(parents=True, exist_ok=True)
+                fh = RotatingFileHandler(
+                    str(target_log),
+                    maxBytes=5 * 1024 * 1024,
+                    backupCount=5,
+                    encoding="utf-8",
+                )
+                fh.setFormatter(formatter)
+                fh._starvell_managed_file = True  # type: ignore[attr-defined]
+                fh._starvell_log_path = resolved_log  # type: ignore[attr-defined]
+                root.addHandler(fh)
+            except OSError:
+                pass
+        else:
+            existing_file_handler.setFormatter(formatter)
+
+        if existing_stream_handler is None:
+            sh = logging.StreamHandler()
+            sh.setFormatter(formatter)
+            sh._starvell_managed_stream = True  # type: ignore[attr-defined]
+            root.addHandler(sh)
+        else:
+            existing_stream_handler.setFormatter(formatter)
+
+        for h in root.handlers:
+            h.setLevel(level)
+            if not any(isinstance(f, SecretRedactingFilter) for f in h.filters):
+                h.addFilter(redacting_filter)
+
+        return root

@@ -533,35 +533,32 @@ class OrdersScreensMixin:
         return text, kb
 
     def _handle_orders_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
-        if data == "sc:chats":
-            self.safe_answer_cbq(call.id)
-            text, kb = self.chats_text_and_kb(page=0, refresh=False)
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="chats",
-                title="Чаты",
-                badge_text=f"{len(self._chats_cache)} диалогов",
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-            )
-            return True
+        if data in ("sc:chats", "sc:chats:r"):
+            is_refresh = data == "sc:chats:r"
 
-        if data == "sc:chats:r":
-            self.safe_answer_cbq(call.id)
-            text, kb = self.chats_text_and_kb(page=0, refresh=True)
-            self._send_section_card(
+            def _work_chats() -> None:
+                text, kb = self.chats_text_and_kb(page=0, refresh=is_refresh)
+                with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                    chats_cnt = len(self._chats_cache)
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="chats",
+                    title="Чаты",
+                    badge_text=f"{chats_cnt} диалогов",
+                    msg=call.message,
+                    msg_id=mid,
+                )
+
+            self._submit_ui_task(
                 cid,
-                text,
-                kb,
-                bg_theme="chats",
-                title="Чаты",
-                badge_text=f"{len(self._chats_cache)} диалогов",
+                data,
+                _work_chats,
+                call_id=call.id,
+                answer_text="⏳ Обновляю чаты…" if is_refresh else "⏳ Загружаю чаты…",
                 msg=call.message,
                 msg_id=mid,
-                call_id=call.id,
             )
             return True
 
@@ -586,26 +583,37 @@ class OrdersScreensMixin:
             return True
 
         if data in ("sc:orders", "sc:orders:r"):
-            self.safe_answer_cbq(call.id)
-            text, kb = self.orders_text_and_kb(refresh=(data == "sc:orders:r"))
-            today_cnt = 0
-            if hasattr(self.store, "order_period_stats"):
-                try:
-                    today_ts, week_ts = period_cutoffs()
-                    st = self.store.order_period_stats(today_ts, week_ts) or {}
-                    today_cnt = int(st.get("today_orders", 0) or 0)
-                except Exception:
-                    today_cnt = 0
-            self._send_section_card(
+            is_refresh = data == "sc:orders:r"
+
+            def _work_orders() -> None:
+                text, kb = self.orders_text_and_kb(refresh=is_refresh)
+                today_cnt = 0
+                if hasattr(self.store, "order_period_stats"):
+                    try:
+                        today_ts, week_ts = period_cutoffs()
+                        st = self.store.order_period_stats(today_ts, week_ts) or {}
+                        today_cnt = int(st.get("today_orders", 0) or 0)
+                    except Exception:
+                        today_cnt = 0
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="orders",
+                    title="Заказы",
+                    badge_text=f"{today_cnt} сегодня",
+                    msg=call.message,
+                    msg_id=mid,
+                )
+
+            self._submit_ui_task(
                 cid,
-                text,
-                kb,
-                bg_theme="orders",
-                title="Заказы",
-                badge_text=f"{today_cnt} сегодня",
+                data,
+                _work_orders,
+                call_id=call.id,
+                answer_text="⏳ Обновляю заказы…" if is_refresh else "⏳ Загружаю заказы…",
                 msg=call.message,
                 msg_id=mid,
-                call_id=call.id,
             )
             return True
 
@@ -754,24 +762,35 @@ class OrdersScreensMixin:
             if not meta or not meta.get("order_id"):
                 self._safe_answer(call.id, "⚠️ Заказ не найден")
                 return True
-            self.safe_answer_cbq(call.id)
-            try:
-                self.cardinal.api.mark_seller_completed(meta["order_id"])
-            except Exception as exc:
-                log.warning("mark_seller_completed(%s) error: %s", meta["order_id"], exc)
-                text, kb = self._order_alert_text_and_kb(osid, meta, status_note="")
-                err_html = f"{text}\n\n⚠️ <b>Не удалось подтвердить заказ:</b> {_esc(format_user_error(exc))}"
-                self._safe_edit(err_html, cid, mid, reply_markup=kb, msg=call.message)
-                return True
-            try:
-                if hasattr(self.store, "update_order_status"):
-                    self.store.update_order_status(meta["order_id"], "COMPLETED")
-            except Exception as exc:
-                log.debug("update_order_status(%s) error: %s", meta["order_id"], exc)
-            text, kb = self._order_alert_text_and_kb(
-                osid, meta, status_note="✅ <b>Заказ подтверждён продавцом.</b>"
+
+            def _work_oc_ok() -> None:
+                try:
+                    self.cardinal.api.mark_seller_completed(meta["order_id"])
+                except Exception as exc:
+                    log.warning("mark_seller_completed(%s) error: %s", meta["order_id"], exc)
+                    text, kb = self._order_alert_text_and_kb(osid, meta, status_note="")
+                    err_html = f"{text}\n\n⚠️ <b>Не удалось подтвердить заказ:</b> {_esc(format_user_error(exc))}"
+                    self._safe_edit(err_html, cid, mid, reply_markup=kb, msg=call.message)
+                    return
+                try:
+                    if hasattr(self.store, "update_order_status"):
+                        self.store.update_order_status(meta["order_id"], "COMPLETED")
+                except Exception as exc:
+                    log.debug("update_order_status(%s) error: %s", meta["order_id"], exc)
+                text, kb = self._order_alert_text_and_kb(
+                    osid, meta, status_note="✅ <b>Заказ подтверждён продавцом.</b>"
+                )
+                self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)
+
+            self._submit_ui_task(
+                cid,
+                f"oc:ok:{osid}",
+                _work_oc_ok,
+                call_id=call.id,
+                answer_text="⏳ Подтверждаю заказ…",
+                msg=call.message,
+                msg_id=mid,
             )
-            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
             return True
 
         if data.startswith("sc:oc:no:"):
@@ -826,45 +845,56 @@ class OrdersScreensMixin:
             if not meta or not meta.get("order_id"):
                 self._safe_answer(call.id, "⚠️ Заказ не найден")
                 return True
-            self.safe_answer_cbq(call.id)
             oid = str(meta["order_id"])
-            try:
-                self.cardinal.api.refund(oid)
-            except Exception as exc:
-                live_st = ""
-                try:
-                    live = self.cardinal.api.order(oid)
-                    if isinstance(live, dict):
-                        live_st = str(live.get("status") or "").strip().upper()
-                except Exception as live_exc:
-                    log.debug("sc:or:ok live order check err (%s): %s", oid, live_exc)
-                if live_st in ("REFUND", "REFUNDED", "CANCELLED", "CANCELED"):
-                    if hasattr(self.store, "update_order_status"):
-                        try:
-                            self.store.update_order_status(oid, live_st)
-                        except Exception as st_exc:
-                            log.debug("sc:or:ok update_order_status err (%s): %s", oid, st_exc)
-                    text, kb = self._order_alert_text_and_kb(
-                        osid,
-                        meta,
-                        status_note="💸 <b>Заказ уже возвращён на Starvell — статус обновлён.</b>",
-                    )
-                    self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
-                    return True
-                text, kb = self._order_alert_text_and_kb(osid, meta, status_note="")
-                err_html = f"{text}\n\n⚠️ <b>Не удалось оформить возврат:</b> {_esc(format_user_error(exc))}"
-                self._safe_edit(err_html, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
-                return True
 
-            if hasattr(self.store, "update_order_status"):
+            def _work_or_ok() -> None:
                 try:
-                    self.store.update_order_status(oid, "REFUND")
-                except Exception as st_exc:
-                    log.debug("sc:or:ok update_order_status err (%s): %s", oid, st_exc)
-            text, kb = self._order_alert_text_and_kb(
-                osid, meta, status_note="💸 <b>Возврат по заказу оформлен.</b>"
+                    self.cardinal.api.refund(oid)
+                except Exception as exc:
+                    live_st = ""
+                    try:
+                        live = self.cardinal.api.order(oid)
+                        if isinstance(live, dict):
+                            live_st = str(live.get("status") or "").strip().upper()
+                    except Exception as live_exc:
+                        log.debug("sc:or:ok live order check err (%s): %s", oid, live_exc)
+                    if live_st in ("REFUND", "REFUNDED", "CANCELLED", "CANCELED"):
+                        if hasattr(self.store, "update_order_status"):
+                            try:
+                                self.store.update_order_status(oid, live_st)
+                            except Exception as st_exc:
+                                log.debug("sc:or:ok update_order_status err (%s): %s", oid, st_exc)
+                        text, kb = self._order_alert_text_and_kb(
+                            osid,
+                            meta,
+                            status_note="💸 <b>Заказ уже возвращён на Starvell — статус обновлён.</b>",
+                        )
+                        self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)
+                        return
+                    text, kb = self._order_alert_text_and_kb(osid, meta, status_note="")
+                    err_html = f"{text}\n\n⚠️ <b>Не удалось оформить возврат:</b> {_esc(format_user_error(exc))}"
+                    self._safe_edit(err_html, cid, mid, reply_markup=kb, msg=call.message)
+                    return
+
+                if hasattr(self.store, "update_order_status"):
+                    try:
+                        self.store.update_order_status(oid, "REFUND")
+                    except Exception as st_exc:
+                        log.debug("sc:or:ok update_order_status err (%s): %s", oid, st_exc)
+                text, kb = self._order_alert_text_and_kb(
+                    osid, meta, status_note="💸 <b>Возврат по заказу оформлен.</b>"
+                )
+                self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)
+
+            self._submit_ui_task(
+                cid,
+                f"or:ok:{osid}",
+                _work_or_ok,
+                call_id=call.id,
+                answer_text="⏳ Оформляю возврат…",
+                msg=call.message,
+                msg_id=mid,
             )
-            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
             return True
 
         if data.startswith("sc:or:no:"):

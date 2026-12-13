@@ -26,7 +26,7 @@ from cardinal.tg_ui.kit import (
     rich_to_plain_html,
 )
 
-from cardinal.tg_ui.screens_hold import (
+from cardinal.tg_ui.screens_hold import (  # noqa: F401 — compatibility re-exports for tests
     HOLD_SCHEDULE_MAX_DISPLAY,
     _HOLD_ITEMS_PER_PAGE,
     _format_hold_countdown,

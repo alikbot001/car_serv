@@ -1,5 +1,5 @@
 [Unit]
-Description=Starvell Cardinal v3.3.0 Seller Automation Runtime
+Description=Starvell Cardinal v3.3.5 Seller Automation Runtime
 After=network-online.target
 Wants=network-online.target
 

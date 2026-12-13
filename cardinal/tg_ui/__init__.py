@@ -1,4 +1,4 @@
-"""Пакет Telegram UI для Starvell Cardinal v3.1.0."""
+"""Пакет Telegram UI для Starvell Cardinal v3.3.5."""
 from __future__ import annotations
 
 from cardinal.tg_ui.controller import (

@@ -1,4 +1,4 @@
-"""Встроенный движок функций Starvell Cardinal v3.1.0: автоответчик, отзывы, автовосстановление лотов, алерты."""
+"""Встроенный движок функций Starvell Cardinal v3.3.5: автоответчик, отзывы, автовосстановление лотов, алерты."""
 from __future__ import annotations
 
 import html
@@ -248,16 +248,16 @@ class FeatureEngine:
                 if price_kopeks <= 0 and isinstance(info, dict) and info.get("price") is not None:
                     try:
                         price_kopeks = rub_to_kopeks(info["price"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("handle_order price parse from web info(%s) err: %s", lot_id, exc)
                 if price_kopeks <= 0:
                     ord_price = getattr(order, "price", 0) or 0
                     ord_qty = max(1, int(getattr(order, "amount", 1) or 1))
                     if ord_price:
                         try:
                             price_kopeks = rub_to_kopeks(float(ord_price) / ord_qty)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.debug("handle_order price parse from order(%s) err: %s", lot_id, exc)
 
                 if remaining is not None and remaining <= 0:
                     if auto_restore:
@@ -269,8 +269,8 @@ class FeatureEngine:
                         if web is not None and hasattr(web, "invalidate_offers_cache"):
                             try:
                                 web.invalidate_offers_cache()
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                log.debug("auto_restore invalidate_offers_cache(%s) err: %s", lot_id, exc)
                         store.bind_offer(
                             lot_id,
                             title=title,
@@ -511,5 +511,5 @@ class FeatureEngine:
         text = f"⚠️ <b>Ошибка [{src_esc}]</b>\n<code>{msg_esc}</code>"
         try:
             self.cardinal.telegram.send_notification(text)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("notify_error(%s) send_notification err: %s", source, exc)

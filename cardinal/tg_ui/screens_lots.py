@@ -199,34 +199,8 @@ class LotsScreensMixin:
 
     def _handle_lots_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
         if data == "sc:offers":
-            text, kb = self.offers_text_and_kb(page=0, refresh=False, fetch=True)
-            total = len(self._offers_cache)
-            active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="reseller",
-                title="Лоты",
-                badge_text=f"{active_cnt} активных из {total}",
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-            )
-            return True
-
-        if data == "sc:offers:r":
-            self._safe_answer(call.id, "Обновляем лоты…")
-            animator = ProgressAnimator(
-                self.bot,
-                cid,
-                mid,
-                "Обновляем лоты…",
-                msg=call.message,
-            )
-            animator.update("Загружаем список со Starvell", force=True)
-            try:
-                text, kb = self.offers_text_and_kb(page=0, refresh=True, fetch=True)
+            def _work_offers() -> None:
+                text, kb = self.offers_text_and_kb(page=0, refresh=False, fetch=True)
                 with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
                     total = len(self._offers_cache)
                     active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
@@ -237,23 +211,70 @@ class LotsScreensMixin:
                     bg_theme="reseller",
                     title="Лоты",
                     badge_text=f"{active_cnt} активных из {total}",
-                    msg=animator.msg,
-                    msg_id=animator.msg_id,
+                    msg=call.message,
+                    msg_id=mid,
                 )
-            except Exception as exc:
-                log.warning("sc:offers:r err: %s", exc)
-                from telebot.types import InlineKeyboardMarkup
 
-                err_kb = InlineKeyboardMarkup(row_width=1)
-                err_kb.add(_btn("⬅️ Назад", "sc:offers"))
-                safe_edit_text(
+            self._submit_ui_task(
+                cid,
+                "offers",
+                _work_offers,
+                call_id=call.id,
+                answer_text="⏳ Загружаю лоты…",
+                msg=call.message,
+                msg_id=mid,
+            )
+            return True
+
+        if data == "sc:offers:r":
+            def _work_offers_refresh() -> None:
+                animator = ProgressAnimator(
                     self.bot,
                     cid,
-                    f"⚠️ <b>Не удалось обновить лоты</b>\n\n{_esc(format_user_error(exc))}",
-                    reply_markup=err_kb,
-                    msg=animator.msg,
-                    msg_id=animator.msg_id,
+                    mid,
+                    "Обновляем лоты…",
+                    msg=call.message,
                 )
+                animator.update("Загружаем список со Starvell", force=True)
+                try:
+                    text, kb = self.offers_text_and_kb(page=0, refresh=True, fetch=True)
+                    with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                        total = len(self._offers_cache)
+                        active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
+                    self._send_section_card(
+                        cid,
+                        text,
+                        kb,
+                        bg_theme="reseller",
+                        title="Лоты",
+                        badge_text=f"{active_cnt} активных из {total}",
+                        msg=animator.msg,
+                        msg_id=animator.msg_id,
+                    )
+                except Exception as exc:
+                    log.warning("sc:offers:r err: %s", exc)
+                    from telebot.types import InlineKeyboardMarkup
+
+                    err_kb = InlineKeyboardMarkup(row_width=1)
+                    err_kb.add(_btn("⬅️ Назад", "sc:offers"))
+                    safe_edit_text(
+                        self.bot,
+                        cid,
+                        f"⚠️ <b>Не удалось обновить лоты</b>\n\n{_esc(format_user_error(exc))}",
+                        reply_markup=err_kb,
+                        msg=animator.msg,
+                        msg_id=animator.msg_id,
+                    )
+
+            self._submit_ui_task(
+                cid,
+                "offers:r",
+                _work_offers_refresh,
+                call_id=call.id,
+                answer_text="⏳ Обновляем лоты…",
+                msg=call.message,
+                msg_id=mid,
+            )
             return True
 
         if data.startswith("sc:offers:p:"):
@@ -279,63 +300,73 @@ class LotsScreensMixin:
 
         if data.startswith("sc:ot:"):
             raw_key = data.split(":", 2)[2]
-            hit: dict[str, Any] | None = None
-            with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
-                target_pid = self._offer_key_map.get(raw_key)
-                if target_pid:
-                    for o in self._offers_cache:
-                        if str(o.get("publicId") or "") == target_pid:
-                            hit = o
-                            break
-                elif raw_key.isdigit():
-                    idx = int(raw_key)
-                    if 0 <= idx < len(self._offers_cache):
-                        hit = self._offers_cache[idx]
-            pid = str(hit.get("publicId") or "") if isinstance(hit, dict) else ""
-            if hit is not None and pid:
-                new_act = not bool(hit.get("isActive"))
-                self.cardinal.api.offer_partial_update(pid, isActive=new_act)
+
+            def _work_offer_toggle() -> None:
+                hit: dict[str, Any] | None = None
                 with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
-                    hit["isActive"] = new_act
-                try:
-                    offer_fn = getattr(self.store, "offer", None)
-                    bind_fn = getattr(self.store, "bind_offer", None)
-                    if callable(offer_fn) and callable(bind_fn):
-                        row = offer_fn(pid)
-                        if isinstance(row, dict):
-                            bind_fn(
-                                pid,
-                                title=str(row.get("title") or ""),
-                                node=str(row.get("node") or ""),
-                                price_kopeks=int(row.get("price_kopeks") or 0),
-                                availability=row.get("availability"),
-                                is_active=new_act,
-                                extra=row.get("extra") if isinstance(row.get("extra"), dict) else None,
-                            )
-                except Exception as exc:
-                    log.debug("sc:ot store sync(%s) error: %s", pid, exc)
-                try:
-                    web_client = getattr(self.cardinal, "web", None)
-                    inv_fn = getattr(web_client, "invalidate_offers_cache", None) if web_client is not None else None
-                    if callable(inv_fn):
-                        inv_fn()
-                except Exception as exc:
-                    log.debug("sc:ot invalidate_offers_cache error: %s", exc)
-                self._safe_answer(call.id, "🟢 Включён" if new_act else "⚪ Выключен")
-                text, kb = self.offers_text_and_kb(page=self._offers_page, refresh=False, fetch=False)
-            else:
-                self._safe_answer(call.id, "Список устарел, обновляю...")
-                text, kb = self.offers_text_and_kb(page=0, refresh=True, fetch=True)
-            with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
-                total = len(self._offers_cache)
-                active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
-            self._send_section_card(
+                    target_pid = self._offer_key_map.get(raw_key)
+                    if target_pid:
+                        for o in self._offers_cache:
+                            if str(o.get("publicId") or "") == target_pid:
+                                hit = o
+                                break
+                    elif raw_key.isdigit():
+                        idx = int(raw_key)
+                        if 0 <= idx < len(self._offers_cache):
+                            hit = self._offers_cache[idx]
+                pid = str(hit.get("publicId") or "") if isinstance(hit, dict) else ""
+                if hit is not None and pid:
+                    new_act = not bool(hit.get("isActive"))
+                    self.cardinal.api.offer_partial_update(pid, isActive=new_act)
+                    with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                        hit["isActive"] = new_act
+                    try:
+                        offer_fn = getattr(self.store, "offer", None)
+                        bind_fn = getattr(self.store, "bind_offer", None)
+                        if callable(offer_fn) and callable(bind_fn):
+                            row = offer_fn(pid)
+                            if isinstance(row, dict):
+                                bind_fn(
+                                    pid,
+                                    title=str(row.get("title") or ""),
+                                    node=str(row.get("node") or ""),
+                                    price_kopeks=int(row.get("price_kopeks") or 0),
+                                    availability=row.get("availability"),
+                                    is_active=new_act,
+                                    extra=row.get("extra") if isinstance(row.get("extra"), dict) else None,
+                                )
+                    except Exception as exc:
+                        log.debug("sc:ot store sync(%s) error: %s", pid, exc)
+                    try:
+                        web_client = getattr(self.cardinal, "web", None)
+                        inv_fn = getattr(web_client, "invalidate_offers_cache", None) if web_client is not None else None
+                        if callable(inv_fn):
+                            inv_fn()
+                    except Exception as exc:
+                        log.debug("sc:ot invalidate_offers_cache error: %s", exc)
+                    text, kb = self.offers_text_and_kb(page=self._offers_page, refresh=False, fetch=False)
+                else:
+                    text, kb = self.offers_text_and_kb(page=0, refresh=True, fetch=True)
+                with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                    total = len(self._offers_cache)
+                    active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="reseller",
+                    title="Лоты",
+                    badge_text=f"{active_cnt} активных из {total}",
+                    msg=call.message,
+                    msg_id=mid,
+                )
+
+            self._submit_ui_task(
                 cid,
-                text,
-                kb,
-                bg_theme="reseller",
-                title="Лоты",
-                badge_text=f"{active_cnt} активных из {total}",
+                f"ot:{raw_key}",
+                _work_offer_toggle,
+                call_id=call.id,
+                answer_text="⏳ Обновляю статус лота…",
                 msg=call.message,
                 msg_id=mid,
             )

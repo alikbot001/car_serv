@@ -1,4 +1,4 @@
-"""Минималистичная Telegram-панель управления Starvell Cardinal v3.3.0.
+"""Минималистичная Telegram-панель управления Starvell Cardinal v3.3.5.
 
 Оркестратор StarvellTGControl (alias StarvellTelegramUI) объединяет 6 изолированных
 экранных миксинов, центральный отказоустойчивый диспетчер callback-запросов,
@@ -30,21 +30,9 @@ from cardinal.core.paths import (
 from cardinal.tg_ui import kit as starvell_ui_kit
 from cardinal.tg_ui.kit import (
     STARVELL_VERSION,
-    _BL_PER_PAGE,
-    _BUMP_INTERVAL_PRESETS,
-    _CHATS_PER_PAGE,
     _FALLBACK_CACHE_LOCK,
     _FSM_TTL_SEC,
-    _OFFERS_PER_PAGE,
-    _PLUGIN_FILENAME_RE,
-    _PLUGIN_MAX_BYTES,
-    _PLUGINS_PER_PAGE,
-    _RULES_PER_PAGE,
-    _SECRET_INLINE_RE,
-    _TOGGLE_KEY_MAP,
     _TTLStateStore,
-    _UUID_LIKE_RE,
-    ProgressAnimator,
     _btn,
     _esc,
     _fmt_price_rub,
@@ -56,18 +44,13 @@ from cardinal.tg_ui.kit import (
     _trim_text,
     _truncate_html,
     _url_btn,
-    edit_progress_status,
     edit_rich_card,
     is_photo_message,
-    make_button,
-    period_cutoffs,
-    render_dashboard_card,
+    render_dashboard_card,  # noqa: F401 — compatibility re-export
     rich_to_plain_html,
     safe_edit_text,
-    send_or_edit_card,
     send_rich_card,
     strip_markup_styles,
-    truncate_tg_html,
 )
 from cardinal.tg_ui.screens_auto import AutoScreensMixin
 from cardinal.tg_ui.screens_hold import HoldScreensMixin
@@ -143,6 +126,9 @@ class StarvellTGControl(
         self._media_pool: ThreadPoolExecutor | None = None
         self._media_inflight: int = 0
         self._media_max_inflight: int = 16
+        self._ui_lock = threading.Lock()
+        self._ui_pool: ThreadPoolExecutor | None = None
+        self._ui_inflight: set[tuple[int, str]] = set()
         self._chimg_inflight: set[tuple[int, int]] = set()
         self._chat_images_cache: OrderedDict[str, tuple[str, list[str]]] = OrderedDict()
         self._answered_cbqs: OrderedDict[str, float] = OrderedDict()
@@ -160,6 +146,101 @@ class StarvellTGControl(
 
     def _is_headless(self) -> bool:
         return (not self.tg.enabled) or isinstance(self.bot, DummyBot)
+
+    def _use_async_ui_pool(self) -> bool:
+        explicit = getattr(self, "_sync_ui_for_tests", None)
+        if explicit is not None:
+            return not bool(explicit)
+        host = getattr(self.cardinal, "host", None)
+        if host is not None and not getattr(host, "async_dispatch", True):
+            return False
+        if callable(getattr(self.bot, "dispatch_callback", None)):
+            return False
+        return True
+
+    def _submit_ui_task(
+        self,
+        cid: int,
+        action_key: str,
+        fn: Callable[[], None],
+        *,
+        call_id: str | None = None,
+        answer_text: str = "",
+        busy_text: str = "⏳ Действие уже выполняется…",
+        msg: Any = None,
+        msg_id: int | None = None,
+    ) -> bool:
+        """Выносит медленный callback в ограниченный ThreadPoolExecutor с дедупликацией по (cid, action_key)."""
+        ui_lock = getattr(self, "_ui_lock", None)
+        if ui_lock is None:
+            ui_lock = threading.Lock()
+            self._ui_lock = ui_lock
+        inflight = getattr(self, "_ui_inflight", None)
+        if inflight is None:
+            inflight = set()
+            self._ui_inflight = inflight
+
+        key = (int(cid), str(action_key))
+        with ui_lock:
+            if key in inflight:
+                already_running = True
+            else:
+                inflight.add(key)
+                already_running = False
+
+        if already_running:
+            if call_id is not None:
+                self._safe_answer(call_id, busy_text)
+            return False
+
+        if call_id is not None:
+            self._safe_answer(call_id, answer_text)
+
+        def _run_guarded() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                log.exception(
+                    "UI callback worker failed [action=%s]: %s",
+                    action_key,
+                    _redact_secrets(str(exc)),
+                )
+                if msg_id is not None:
+                    try:
+                        self._safe_edit(
+                            f"⚠️ <b>Ошибка:</b> {_esc(_redact_secrets(format_user_error(exc)))}",
+                            cid,
+                            msg_id,
+                            msg=msg,
+                        )
+                    except Exception:
+                        pass
+            finally:
+                with ui_lock:
+                    inflight.discard(key)
+
+        if not self._use_async_ui_pool():
+            _run_guarded()
+            return True
+
+        with ui_lock:
+            bg_stop = getattr(self, "_bg_stop", None)
+            if bg_stop is not None and bg_stop.is_set():
+                inflight.discard(key)
+                return False
+            pool = getattr(self, "_ui_pool", None)
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-tg-ui")
+                self._ui_pool = pool
+
+        try:
+            pool.submit(_run_guarded)
+            return True
+        except Exception as exc:
+            with ui_lock:
+                inflight.discard(key)
+            log.debug("ui worker submit error (%s): %s", action_key, exc)
+            return False
 
     def _init_defaults(self) -> None:
         defaults = {
@@ -844,10 +925,9 @@ class StarvellTGControl(
 
             _slow_exact = (
                 "sc:upd", "sc:main", "sc:main:r", "sc:profile", "sc:profile:r",
-                "sc:sys", "sc:sys:r", "sc:offers", "sc:offers:r",
-                "sc:chats", "sc:chats:r", "sc:orders", "sc:orders:r",
+                "sc:sys", "sc:sys:r",
             )
-            _slow_prefixes = ("sc:offers:p:", "sc:chats:p:", "sc:ch:", "sc:ot:", "sc:oc:ok:", "sc:or:ok:", "sc:hold:")
+            _slow_prefixes = ("sc:offers:p:", "sc:chats:p:", "sc:ch:", "sc:hold:")
             if data in _slow_exact or data.startswith(_slow_prefixes):
                 self.safe_answer_cbq(call.id)
 
@@ -1031,13 +1111,23 @@ class StarvellTGControl(
                 inflight_set = getattr(self, "_chimg_inflight", None)
                 if inflight_set is not None:
                     inflight_set.clear()
-        if pool is not None:
-            try:
-                pool.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                pool.shutdown(wait=False)
-            except Exception:
-                pass
+        ui_pool = None
+        ui_lock = getattr(self, "_ui_lock", None)
+        if ui_lock is not None:
+            with ui_lock:
+                ui_pool = getattr(self, "_ui_pool", None)
+                self._ui_pool = None
+                ui_inflight = getattr(self, "_ui_inflight", None)
+                if ui_inflight is not None:
+                    ui_inflight.clear()
+        for active_pool in (pool, ui_pool):
+            if active_pool is not None:
+                try:
+                    active_pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    active_pool.shutdown(wait=False)
+                except Exception:
+                    pass
 
     def _bg_loop(self) -> None:
         while not self._bg_stop.is_set():

@@ -1,4 +1,4 @@
-"""Пакет Starvell Cardinal v3.1.0 с обратной совместимостью legacy-импортов starvell_*."""
+"""Пакет Starvell Cardinal v3.3.5 с обратной совместимостью legacy-импортов starvell_*."""
 from __future__ import annotations
 
 import importlib
