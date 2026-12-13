@@ -1814,7 +1814,7 @@ def render_dashboard_card(
             if frosted_bytes is not None:
                 return frosted_bytes
         except Exception as exc:
-            log.debug("frosted render fallback to OLED (%s): %s", bg_theme, exc)
+            log.warning("frosted render fallback to OLED (%s): %s", bg_theme, exc)
 
     # Предварительный расчёт высоты (классический OLED fallback)
     y = _OUTER_PAD + _INNER_PAD_Y
@@ -3342,6 +3342,7 @@ def edit_rich_card(
     reply_markup: Any = None,
     photo_bytes: bytes | None = None,
     fallback_html: str | None = None,
+    msg: Any = None,
 ) -> Any:
     """Обновляет Rich Message на месте через editMessageText (Bot API 10.2+) с надёжным fallback."""
     if message_id is None:
@@ -3429,6 +3430,7 @@ def edit_rich_card(
                 photo_bytes,
                 truncate_tg_html(plain, _TG_CAPTION_LIMIT),
                 reply_markup=reply_markup,
+                msg=msg,
                 msg_id=message_id,
                 fallback_html=truncate_tg_html(plain, 4096),
             )
@@ -3437,6 +3439,7 @@ def edit_rich_card(
             chat_id,
             truncate_tg_html(plain, 4096),
             reply_markup=reply_markup,
+            msg=msg,
             msg_id=message_id,
         )
     except Exception as exc:

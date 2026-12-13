@@ -442,6 +442,7 @@ class StarvellTGControl(
                 reply_markup=reply_markup,
                 photo_bytes=effective_photo,
                 fallback_html=plain_fallback,
+                msg=msg,
             )
         return send_rich_card(
             self.bot,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import errno
+import io
 import logging
 import math
 import os
@@ -328,6 +329,7 @@ class PluginsScreensMixin:
             toggle_btn,
             _btn("🗑 Удалить", f"sc:pd:{pkey}", style="danger"),
         )
+        kb.row(_btn("📤 Отправить файл", f"sc:ps:{pkey}", style="primary"))
         if notice:
             kb.row(_btn("🔄 Перезапустить", "sc:rst:pl", style="primary"))
         kb.row(_btn("◀ Назад", "sc:plugins"))
@@ -415,6 +417,109 @@ class PluginsScreensMixin:
                 return True
             text, kb = self.plugin_card_text_and_kb(target_name)
             self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+            return True
+
+        if data.startswith("sc:ps:"):
+            raw_key = data.split(":", 2)[2]
+            target_name = self._resolve_plugin_key(raw_key)
+            if not target_name:
+                self._safe_answer(call.id, "⚠️ Плагин не найден")
+                text, kb = self.plugins_text_and_kb(page=self._plugins_page)
+                self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)
+                return True
+
+            act_path = self._safe_plugin_target(self.plugins_dir, target_name)
+            dis_path = self._safe_plugin_target(self.disabled_dir, target_name)
+            if act_path is None and dis_path is None:
+                self._safe_answer(call.id, "⛔ Недопустимый путь плагина", show_alert=True)
+                return True
+
+            allowed_parents = {self.plugins_dir.resolve(), self.disabled_dir.resolve()}
+            file_path: Path | None = None
+            for cand in (act_path, dis_path):
+                if cand is None:
+                    continue
+                try:
+                    resolved = cand.resolve()
+                except OSError:
+                    continue
+                if (
+                    resolved.parent in allowed_parents
+                    and resolved.is_file()
+                    and resolved.suffix == ".py"
+                ):
+                    file_path = resolved
+                    break
+
+            if file_path is None:
+                self._safe_answer(call.id, "⚠️ Файл плагина не найден")
+                text, kb = self.plugins_text_and_kb(page=self._plugins_page)
+                self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)
+                return True
+
+            if self._is_headless():
+                return True
+
+            send_lock = getattr(self, "_plugin_send_lock", None)
+            if send_lock is None:
+                send_lock = threading.Lock()
+                self._plugin_send_lock = send_lock
+            inflight = getattr(self, "_plugin_send_inflight", None)
+            if inflight is None:
+                inflight = set()
+                self._plugin_send_inflight = inflight
+
+            inflight_key = (int(cid), target_name)
+            with send_lock:
+                if inflight_key in inflight:
+                    self._safe_answer(call.id, "⏳ Файл уже отправляется...")
+                    return True
+                inflight.add(inflight_key)
+
+            self._safe_answer(call.id, "📤 Отправляю файл...")
+            meta = self._read_plugin_meta(target_name)
+            caption = (
+                f"🧩 <b>{_esc(_trim_text(meta['name'], 100))}</b> "
+                f"(<code>{_esc(meta['version'])}</code>)\n"
+                f"📄 <code>{_esc(target_name)}</code>"
+            )
+
+            def _send_worker() -> None:
+                try:
+                    raw_bytes = file_path.read_bytes()
+                    doc_buf = io.BytesIO(raw_bytes)
+                    doc_buf.name = target_name
+                    try:
+                        self.bot.send_document(
+                            cid,
+                            doc_buf,
+                            visible_file_name=target_name,
+                            caption=caption,
+                            parse_mode="HTML",
+                        )
+                    except TypeError:
+                        doc_buf.seek(0)
+                        self.bot.send_document(
+                            cid,
+                            doc_buf,
+                            caption=caption,
+                            parse_mode="HTML",
+                        )
+                except Exception as exc:
+                    log.warning("send_plugin_file(%s) err: %s", target_name, exc)
+                    try:
+                        self._safe_send(
+                            cid,
+                            f"❌ Не удалось отправить файл плагина <code>{_esc(target_name)}</code>: "
+                            f"{_esc(format_user_error(exc))}",
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    with send_lock:
+                        inflight.discard(inflight_key)
+
+            threading.Thread(target=_send_worker, daemon=True, name="sv-plg-send").start()
             return True
 
         if data.startswith("sc:pt:"):

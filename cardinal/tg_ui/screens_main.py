@@ -227,67 +227,126 @@ def _collect_system_metrics(cardinal: Any) -> dict[str, Any]:
 class MainScreensMixin:
     """Миксин главного меню, профиля аккаунта, справки и навигации отмены."""
 
-    def main_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
+    def _get_balance_snapshot(self, ttl: float = 60.0) -> tuple[dict[str, Any] | None, bool]:
+        """Мгновенно читает кэш баланса из памяти без сетевых запросов.
+
+        Возвращает (balance_dict | None, is_stale).
+        """
+        now = time.monotonic()
+        raw_cache = None
+        c_lock = getattr(self.cardinal, "_cache_lock", None)
+        if c_lock is not None:
+            try:
+                with c_lock:
+                    raw_cache = getattr(self.cardinal, "_balance_cache", None)
+            except Exception:
+                raw_cache = getattr(self.cardinal, "_balance_cache", None)
+        else:
+            raw_cache = getattr(self.cardinal, "_balance_cache", None)
+
+        if isinstance(raw_cache, tuple) and len(raw_cache) == 2 and isinstance(raw_cache[1], dict):
+            try:
+                ts = float(raw_cache[0])
+                return dict(raw_cache[1]), (now - ts) >= ttl
+            except (TypeError, ValueError):
+                pass
+
+        w_lock = getattr(self, "_main_warmup_lock", None)
+        if w_lock is not None:
+            with w_lock:
+                local_snap = getattr(self, "_main_balance_snapshot", None)
+        else:
+            local_snap = getattr(self, "_main_balance_snapshot", None)
+        if isinstance(local_snap, tuple) and len(local_snap) == 2 and isinstance(local_snap[1], dict):
+            try:
+                ts = float(local_snap[0])
+                return dict(local_snap[1]), (now - ts) >= ttl
+            except (TypeError, ValueError):
+                pass
+
+        return None, True
+
+    def _is_orders_history_stale(self, ttl: float = 120.0) -> bool:
+        """Проверяет, устарела ли синхронизация истории заказов без запуска сетевых запросов."""
+        if not callable(getattr(self.cardinal, "sync_orders_history", None)):
+            return False
+        last_ts = float(getattr(self.cardinal, "_orders_sync_ts", 0.0) or 0.0)
+        if last_ts <= 0.0:
+            return True
+        return (time.monotonic() - last_ts) >= ttl
+
+    def _trigger_main_bg_warmup(
+        self,
+        chat_id: int,
+        msg_id: int | None = None,
+        *,
+        msg: Any = None,
+        force: bool = False,
+    ) -> bool:
+        """Запускает дедуплицированный фоновый прогрев баланса и истории заказов с обновлением карточки."""
+        if self._is_headless():
+            return False
+        if not getattr(self.cardinal, "api", None):
+            return False
+
+        lock = getattr(self, "_main_warmup_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._main_warmup_lock = lock
+        with lock:
+            if getattr(self, "_main_warmup_inflight", False):
+                return False
+            self._main_warmup_inflight = True
+
+        def _worker() -> None:
+            updated = False
+            try:
+                try:
+                    bal = self._get_balance_cached(ttl=60.0, force=force)
+                    if isinstance(bal, dict) and bal:
+                        with lock:
+                            self._main_balance_snapshot = (time.monotonic(), dict(bal))
+                        updated = True
+                except Exception as exc:
+                    log.debug("main bg warmup balance err: %s", exc)
+
+                sync_fn = getattr(self.cardinal, "sync_orders_history", None)
+                if callable(sync_fn):
+                    try:
+                        _, week_ts = period_cutoffs()
+                        sync_fn(
+                            max_pages=3,
+                            ttl=120.0,
+                            force=force,
+                            stop_before_ts=week_ts - 86400,
+                        )
+                        updated = True
+                    except Exception as exc:
+                        log.debug("main bg warmup sync_orders_history err: %s", exc)
+
+                if msg_id is not None and (updated or force) and not self._is_headless():
+                    try:
+                        png_bytes, caption_html, kb, fallback_text = self.main_card_and_kb(refresh=False)
+                        self._deliver_rich_card(
+                            chat_id,
+                            caption_html,
+                            reply_markup=kb,
+                            photo_bytes=png_bytes,
+                            fallback_html=fallback_text,
+                            msg=msg,
+                            msg_id=msg_id,
+                        )
+                    except Exception as exc:
+                        log.debug("main bg warmup card edit err: %s", exc)
+            finally:
+                with lock:
+                    self._main_warmup_inflight = False
+
+        threading.Thread(target=_worker, daemon=True, name="sv-main-warmup").start()
+        return True
+
+    def _build_main_menu_data(self, refresh: bool = False) -> dict[str, Any]:
         from telebot.types import InlineKeyboardMarkup
-
-        eo = "🟢" if self._flag("eternal_online") else "⚪"
-        ab = "🟢" if self._flag("auto_bump") else "⚪"
-        ar = "🟢" if self._flag("auto_reply") else "⚪"
-        arev = "🟢" if self._flag("auto_review_reply") else "⚪"
-        api_ok = "🟢" if getattr(self.cardinal, "api", None) else "🔴"
-        web_ok = "🟢" if getattr(self.cardinal, "web", None) else "🔴"
-        active_cnt = len([p for p in self.plugins_dir.glob("*.py") if not p.name.startswith("_")])
-        disabled_cnt = len([p for p in self.disabled_dir.glob("*.py") if not p.name.startswith("_")])
-        total_cnt = active_cnt + disabled_cnt
-
-        try:
-            bal = self._get_balance_cached(ttl=60.0, force=refresh)
-            age = int(self._balance_cache_age())
-            age_part = f" · {age}с" if age > 0 else ""
-            bal_str = (
-                f"{kopeks_to_rub(bal.get('rubBalance'))} ₽ "
-                f"(холд {kopeks_to_rub(bal.get('heldRubBalance'))} ₽){age_part}"
-            )
-        except Exception:
-            bal_str = "—"
-
-        kv_acc = rich_kv_table([
-            ("👤 Аккаунт", f"<code>{_esc(self.cardinal.username)}</code>"),
-            ("💰 Баланс", f"<b>{_esc(bal_str)}</b>"),
-            ("🔌 Подключение", f"{api_ok} · Сайт {web_ok}"),
-            ("🧩 Плагины", f"<b>{active_cnt}/{total_cnt}</b>"),
-        ])
-        kv_mod = rich_kv_table([
-            ("Онлайн", eo),
-            ("Поднятие", ab),
-            ("Приветствие", ar),
-            ("Отзывы", arev),
-        ])
-        text = (
-            f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b>\n"
-            f"{rich_divider()}\n"
-            f"{kv_acc}\n"
-            f"{rich_divider()}\n"
-            f"{kv_mod}"
-        )
-        kb = InlineKeyboardMarkup(row_width=2)
-        kb.add(
-            _btn("📦 Лоты", "sc:offers", style="primary"),
-            _btn("💬 Чаты", "sc:chats", style="primary"),
-        )
-        kb.add(
-            _btn("🧩 Плагины", "sc:plugins"),
-            _btn("⚙️ Настройки", "sc:cfg"),
-        )
-        kb.add(
-            _btn("📊 Профиль", "sc:sys"),
-            _btn("🔄 Обновить", "sc:main:r", style="success"),
-        )
-        kb.row(_btn("❓ Справка", "sc:help"))
-        return text, kb
-
-    def main_card_and_kb(self, refresh: bool = False) -> tuple[bytes | None, str, Any, str]:
-        fallback_text, kb = self.main_text_and_kb(refresh=refresh)
 
         has_api = bool(getattr(self.cardinal, "api", None))
         has_web = bool(getattr(self.cardinal, "web", None))
@@ -305,17 +364,18 @@ class MainScreensMixin:
         if hasattr(self.store, "order_period_stats"):
             try:
                 today_ts, week_ts = period_cutoffs()
-                sync_fn = getattr(self.cardinal, "sync_orders_history", None)
-                if callable(sync_fn):
-                    try:
-                        sync_fn(
-                            max_pages=3,
-                            ttl=120.0,
-                            force=refresh,
-                            stop_before_ts=week_ts - 86400,
-                        )
-                    except Exception as sync_exc:
-                        log.debug("main_card sync_orders_history err: %s", sync_exc)
+                if refresh:
+                    sync_fn = getattr(self.cardinal, "sync_orders_history", None)
+                    if callable(sync_fn):
+                        try:
+                            sync_fn(
+                                max_pages=3,
+                                ttl=120.0,
+                                force=True,
+                                stop_before_ts=week_ts - 86400,
+                            )
+                        except Exception as sync_exc:
+                            log.debug("main_card sync_orders_history err: %s", sync_exc)
                 st = self.store.order_period_stats(today_ts, week_ts) or {}
                 today_orders = int(st.get("today_orders", 0) or 0)
                 week_orders = int(st.get("week_orders", 0) or 0)
@@ -342,14 +402,34 @@ class MainScreensMixin:
             if isinstance(c, dict)
         )
 
-        try:
-            bal = self._get_balance_cached(ttl=60.0, force=False)
-            bal_str = (
-                f"{kopeks_to_rub(bal.get('rubBalance'))} ₽ "
-                f"(холд {kopeks_to_rub(bal.get('heldRubBalance'))} ₽)"
-            )
-        except Exception:
-            bal_str = "—"
+        if refresh:
+            try:
+                bal = self._get_balance_cached(ttl=60.0, force=True)
+                if isinstance(bal, dict) and bal:
+                    w_lock = getattr(self, "_main_warmup_lock", None)
+                    if w_lock is not None:
+                        with w_lock:
+                            self._main_balance_snapshot = (time.monotonic(), dict(bal))
+                    else:
+                        self._main_balance_snapshot = (time.monotonic(), dict(bal))
+                bal_str = (
+                    f"{kopeks_to_rub(bal.get('rubBalance'))} ₽ "
+                    f"(холд {kopeks_to_rub(bal.get('heldRubBalance'))} ₽)"
+                )
+            except Exception:
+                bal_str = "—"
+        else:
+            bal, _ = self._get_balance_snapshot(ttl=60.0)
+            if isinstance(bal, dict) and (bal.get("rubBalance") is not None or bal.get("heldRubBalance") is not None):
+                try:
+                    bal_str = (
+                        f"{kopeks_to_rub(bal.get('rubBalance'))} ₽ "
+                        f"(холд {kopeks_to_rub(bal.get('heldRubBalance'))} ₽)"
+                    )
+                except Exception:
+                    bal_str = "—"
+            else:
+                bal_str = "—"
 
         active_plg = len([p for p in self.plugins_dir.glob("*.py") if not p.name.startswith("_")])
         disabled_plg = len([p for p in self.disabled_dir.glob("*.py") if not p.name.startswith("_")])
@@ -366,27 +446,6 @@ class MainScreensMixin:
         mod_parts.append(f"Плагины {active_plg}/{total_plg}")
         modules_str = " · ".join(mod_parts)
 
-        png_bytes = render_dashboard_card(
-            title=f"Starvell Cardinal v{STARVELL_VERSION}",
-            badge_text=badge_text,
-            badge_color=badge_color,
-            table_title="Обзор продаж",
-            table_headers=("Сегодня", "7 дней"),
-            table_rows=(
-                ("Заказы", str(today_orders), str(week_orders)),
-                ("Выручка", _fmt_price_rub(today_rev), _fmt_price_rub(week_rev), "#22C55E"),
-                ("Активные лоты", str(active_lots), f"из {total_lots}"),
-                ("Чаты", str(chats_cnt), f"{unread_cnt} нов."),
-            ),
-            kv_title="Аккаунт Starvell",
-            kv_rows=(
-                ("Профиль", str(getattr(self.cardinal, "username", "") or "—")),
-                ("Баланс", bal_str, "#22C55E"),
-                ("Модули", modules_str),
-            ),
-            footer_text=f"Starvell Cardinal v{STARVELL_VERSION} · {time.strftime('%H:%M:%S')}",
-            bg_theme="cardinal",
-        )
         sales_tbl = rich_data_table(
             ("", "Сегодня", "7 дней"),
             (
@@ -413,7 +472,68 @@ class MainScreensMixin:
             f"{rich_divider()}\n"
             f"👤 <b>Аккаунт Starvell</b>\n{acc_kv}"
         )
-        return png_bytes, caption_html, kb, rich_to_plain_html(fallback_text)
+
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            _btn("📦 Лоты", "sc:offers", style="primary"),
+            _btn("💬 Чаты", "sc:chats", style="primary"),
+        )
+        kb.add(
+            _btn("🧩 Плагины", "sc:plugins"),
+            _btn("⚙️ Настройки", "sc:cfg"),
+        )
+        kb.add(
+            _btn("📊 Профиль", "sc:sys"),
+            _btn("🔄 Обновить", "sc:main:r", style="success"),
+        )
+        kb.row(_btn("❓ Справка", "sc:help"))
+
+        return {
+            "badge_text": badge_text,
+            "badge_color": badge_color,
+            "today_orders": today_orders,
+            "week_orders": week_orders,
+            "today_rev": today_rev,
+            "week_rev": week_rev,
+            "active_lots": active_lots,
+            "total_lots": total_lots,
+            "chats_cnt": chats_cnt,
+            "unread_cnt": unread_cnt,
+            "bal_str": bal_str,
+            "modules_str": modules_str,
+            "caption_html": caption_html,
+            "kb": kb,
+        }
+
+    def main_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
+        data = self._build_main_menu_data(refresh=refresh)
+        return data["caption_html"], data["kb"]
+
+    def main_card_and_kb(self, refresh: bool = False) -> tuple[bytes | None, str, Any, str]:
+        data = self._build_main_menu_data(refresh=refresh)
+        png_bytes = render_dashboard_card(
+            title=f"Starvell Cardinal v{STARVELL_VERSION}",
+            badge_text=data["badge_text"],
+            badge_color=data["badge_color"],
+            table_title="Обзор продаж",
+            table_headers=("Сегодня", "7 дней"),
+            table_rows=(
+                ("Заказы", str(data["today_orders"]), str(data["week_orders"])),
+                ("Выручка", _fmt_price_rub(data["today_rev"]), _fmt_price_rub(data["week_rev"]), "#22C55E"),
+                ("Активные лоты", str(data["active_lots"]), f"из {data['total_lots']}"),
+                ("Чаты", str(data["chats_cnt"]), f"{data['unread_cnt']} нов."),
+            ),
+            kv_title="Аккаунт Starvell",
+            kv_rows=(
+                ("Профиль", str(getattr(self.cardinal, "username", "") or "—")),
+                ("Баланс", data["bal_str"], "#22C55E"),
+                ("Модули", data["modules_str"]),
+            ),
+            footer_text=f"Starvell Cardinal v{STARVELL_VERSION} · {time.strftime('%H:%M:%S')}",
+            bg_theme="cardinal",
+        )
+        caption_html = data["caption_html"]
+        return png_bytes, caption_html, data["kb"], rich_to_plain_html(caption_html)
 
     def _send_main_card(
         self,
@@ -427,7 +547,7 @@ class MainScreensMixin:
         if self._is_headless():
             return
         png_bytes, caption_html, kb, fallback_text = self.main_card_and_kb(refresh=refresh)
-        self._deliver_rich_card(
+        sent = self._deliver_rich_card(
             chat_id,
             caption_html,
             reply_markup=kb,
@@ -437,6 +557,12 @@ class MainScreensMixin:
             msg_id=msg_id,
             call_id=call_id,
         )
+        if not refresh:
+            _, bal_stale = self._get_balance_snapshot(ttl=60.0)
+            if bal_stale or self._is_orders_history_stale(ttl=120.0):
+                target_mid = msg_id if msg_id is not None else getattr(sent, "message_id", None)
+                target_msg = sent if sent is not None else msg
+                self._trigger_main_bg_warmup(chat_id, target_mid, msg=target_msg, force=False)
 
     def _send_section_card(
         self,
@@ -903,7 +1029,11 @@ class MainScreensMixin:
             return True
 
         if data == "sc:main:r":
-            self._send_main_card(cid, refresh=True, msg=call.message, msg_id=mid, call_id=call.id)
+            if not getattr(self.cardinal, "api", None):
+                self._send_main_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
+                return True
+            started = self._trigger_main_bg_warmup(cid, mid, msg=call.message, force=True)
+            self._safe_answer(call.id, "🔄 Обновляю..." if started else "⏳ Уже обновляю...")
             return True
 
         if data == "sc:help":
@@ -922,7 +1052,22 @@ class MainScreensMixin:
         if data.startswith("sc:cancel:"):
             target = data.split(":", 2)[2]
             self._clear_state(cid, uid)
-            if target == "main":
+            _known_card_targets = {
+                "offers", "chats", "plugins", "sys", "profile",
+                "orders", "fees", "auto", "cfg", "settings",
+                "tech", "diag", "tech:diag",
+            }
+            _known_text_targets = {
+                "help", "upd", "rev", "rules", "ntf", "bl", "creds",
+            }
+            if (
+                target == "main"
+                or (
+                    target not in _known_card_targets
+                    and target not in _known_text_targets
+                    and not target.startswith(("ch:", "pv:"))
+                )
+            ):
                 self._send_main_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
                 return True
             text, kb = self._screen_by_name(target)
