@@ -275,7 +275,7 @@ class PluginsScreensMixin:
             kb.row(*nav_btns)
 
         kb.row(_btn("➕ Загрузить плагин", "sc:padd", style="success"))
-        kb.row(_btn("⬅️ Назад", "sc:main"))
+        kb.row(_btn("◀ Назад", "sc:main"))
         return f"{header}\n{rich_divider()}\n{body}", kb
 
     def plugin_card_text_and_kb(self, fname: str, notice: str = "") -> tuple[str, Any]:
@@ -284,7 +284,7 @@ class PluginsScreensMixin:
         meta = self._read_plugin_meta(fname)
         if not meta["exists"]:
             kb = InlineKeyboardMarkup(row_width=1)
-            kb.add(_btn("⬅️ Назад", "sc:plugins"))
+            kb.add(_btn("◀ Назад", "sc:plugins"))
             return "⚠️ Плагин не найден. Возможно, файл уже был удалён.", kb
 
         pkey = _short_cb_key(fname)
@@ -303,12 +303,17 @@ class PluginsScreensMixin:
         if cmd_lines:
             kv_rows.append(("Команды", cmd_lines))
         desc_esc = _esc(_trim_text(meta["description"], 400, single_line=False))
+        desc_block = (
+            f"<blockquote expandable>{desc_esc}</blockquote>"
+            if (len(desc_esc) > 160 or "\n" in desc_esc)
+            else f"<i>{desc_esc}</i>"
+        )
         lines = [
             f"🧩 <b>{_esc(_trim_text(meta['name'], 120))}</b>",
             rich_divider(),
             rich_kv_table(kv_rows),
             rich_divider(),
-            f"<blockquote>{desc_esc}</blockquote>",
+            desc_block,
         ]
         if notice:
             lines.append(f"\n{notice}")
@@ -324,8 +329,8 @@ class PluginsScreensMixin:
             _btn("🗑 Удалить", f"sc:pd:{pkey}", style="danger"),
         )
         if notice:
-            kb.row(_btn("🔄 Перезапустить", "sc:rst", style="primary"))
-        kb.row(_btn("⬅️ Назад", "sc:plugins"))
+            kb.row(_btn("🔄 Перезапустить", "sc:rst:pl", style="primary"))
+        kb.row(_btn("◀ Назад", "sc:plugins"))
         return "\n".join(lines), kb
 
     def plugin_delete_confirm_text_and_kb(self, fname: str) -> tuple[str, Any]:
@@ -334,7 +339,7 @@ class PluginsScreensMixin:
         meta = self._read_plugin_meta(fname)
         if not meta["exists"]:
             kb = InlineKeyboardMarkup(row_width=1)
-            kb.add(_btn("⬅️ Назад", "sc:plugins"))
+            kb.add(_btn("◀ Назад", "sc:plugins"))
             return "⚠️ Плагин не найден.", kb
 
         pkey = _short_cb_key(fname)
@@ -353,13 +358,14 @@ class PluginsScreensMixin:
         )
         return text, kb
 
-    def restart_confirm_text_and_kb(self, back_cb: str = "sc:plugins") -> tuple[str, Any]:
+    def restart_confirm_text_and_kb(self, back_cb: str = "sc:main") -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
 
         text = (
-            "🔄 <b>Перезапуск Starvell Cardinal</b>\n\n"
-            "<blockquote>Вы уверены, что хотите перезапустить бота?\n"
-            "Он вернётся в сеть через несколько секунд.</blockquote>"
+            f"🔄 <b>Перезапуск Starvell Cardinal</b>\n"
+            f"{rich_divider()}\n"
+            "Вы уверены, что хотите перезапустить бота?\n"
+            "Он вернётся в сеть через несколько секунд."
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
@@ -378,7 +384,9 @@ class PluginsScreensMixin:
                     page = 0
             text, kb = self.plugins_text_and_kb(page=page)
             with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                total_plg = len(self._plugins_cache)
                 active_plg = sum(1 for _, is_act in self._plugins_cache if is_act)
+                disabled_plg = total_plg - active_plg
             self._send_section_card(
                 cid,
                 text,
@@ -386,6 +394,11 @@ class PluginsScreensMixin:
                 bg_theme="plugins",
                 title="Плагины",
                 badge_text=f"{active_plg} подключено",
+                rows=(
+                    ("Всего плагинов", str(total_plg)),
+                    ("Активных", f"{active_plg} / {total_plg}", "#4ADE80" if active_plg > 0 else "#CBD5E1"),
+                    ("Отключённых", str(disabled_plg), "#F87171" if disabled_plg > 0 else "#CBD5E1"),
+                ),
                 msg=call.message,
                 msg_id=mid,
                 call_id=call.id,
@@ -480,15 +493,15 @@ class PluginsScreensMixin:
             kb = InlineKeyboardMarkup(row_width=1)
             if deleted:
                 self._safe_answer(call.id, "🗑 Плагин удалён")
-                kb.add(_btn("🔄 Перезапустить", "sc:rst", style="danger"))
-                kb.add(_btn("⬅️ Назад", "sc:plugins"))
+                kb.add(_btn("🔄 Перезапустить", "sc:rst:pl", style="danger"))
+                kb.add(_btn("◀ Назад", "sc:plugins"))
                 msg_text = (
                     f"✅ Плагин «<b>{_esc(_trim_text(meta['name'], 100))}</b>» удалён.\n\n"
                     "⚠️ Изменения вступят в силу после перезапуска Starvell Cardinal."
                 )
             else:
                 self._safe_answer(call.id, "⚠️ Файл уже удалён")
-                kb.add(_btn("⬅️ Назад", "sc:plugins"))
+                kb.add(_btn("◀ Назад", "sc:plugins"))
                 msg_text = "⚠️ Файл плагина не найден."
             self._safe_edit(msg_text, cid, mid, reply_markup=kb, msg=call.message)
             return True
@@ -517,38 +530,6 @@ class PluginsScreensMixin:
             )
             return True
 
-        if data == "sc:rst":
-            text, kb = self.restart_confirm_text_and_kb(back_cb="sc:plugins")
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="settings",
-                title="Перезапуск",
-                badge_text="ПЕРЕЗАПУСК",
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-                overflow_mode="text_fallback",
-            )
-            return True
-
-        if data == "sc:rst:tech":
-            text, kb = self.restart_confirm_text_and_kb(back_cb="sc:tech")
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="settings",
-                title="Перезапуск",
-                badge_text="ПЕРЕЗАПУСК",
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-                overflow_mode="text_fallback",
-            )
-            return True
-
         if data == "sc:rst:ok":
             lock = getattr(self, "_restart_lock", None)
             if lock is None:
@@ -561,13 +542,41 @@ class PluginsScreensMixin:
                 self._restart_inflight = True
             self._safe_answer(call.id, "🔄 Перезапускаю...")
             self._safe_edit(
-                "🔄 <b>Перезапускаю бота...</b>\n\n"
-                "<blockquote>Через 5–10 секунд он снова выйдет на связь.</blockquote>",
+                f"🔄 <b>Перезапускаю бота...</b>\n{rich_divider()}\n"
+                "Через 5–10 секунд он снова выйдет на связь.",
                 cid,
                 mid,
                 msg=call.message,
             )
             threading.Timer(1.0, self._perform_restart).start()
+            return True
+
+        if data == "sc:rst" or data.startswith("sc:rst:"):
+            target = data.split(":", 2)[2] if data.startswith("sc:rst:") else "main"
+            back_map = {
+                "pl": "sc:plugins",
+                "plugins": "sc:plugins",
+                "upd": "sc:upd",
+                "update": "sc:upd",
+                "tech": "sc:tech",
+                "cfg": "sc:cfg",
+                "settings": "sc:cfg",
+                "main": "sc:main",
+            }
+            back_cb = back_map.get(target, "sc:main")
+            text, kb = self.restart_confirm_text_and_kb(back_cb=back_cb)
+            self._send_section_card(
+                cid,
+                text,
+                kb,
+                bg_theme="settings",
+                title="Перезапуск",
+                badge_text="ПЕРЕЗАПУСК",
+                msg=call.message,
+                msg_id=mid,
+                call_id=call.id,
+                overflow_mode="text_fallback",
+            )
             return True
 
         return False
@@ -638,7 +647,7 @@ class PluginsScreensMixin:
                     from telebot.types import InlineKeyboardMarkup
 
                     rst_kb = InlineKeyboardMarkup(row_width=1)
-                    rst_kb.add(_btn("🔄 Перезапустить", "sc:rst", style="danger"))
+                    rst_kb.add(_btn("🔄 Перезапустить", "sc:rst:pl", style="danger"))
                     saved_meta = self._read_plugin_meta(fname)
                     self._safe_reply(
                         msg,

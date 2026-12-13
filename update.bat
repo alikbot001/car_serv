@@ -8,7 +8,25 @@ cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" goto :no_venv
 
-".venv\Scripts\python.exe" -m cardinal.core.updater --apply
+if "%~1"=="" goto :run_apply
+if /i "%~1"=="check" goto :run_args
+if /i "%~1"=="apply" goto :run_args
+if /i "%~1"=="--check" goto :run_args
+if /i "%~1"=="--apply" goto :run_args
+goto :run_apply_extra
+
+:run_args
+".venv\Scripts\python.exe" main.py update %*
+goto :after_run
+
+:run_apply_extra
+".venv\Scripts\python.exe" main.py update apply %*
+goto :after_run
+
+:run_apply
+".venv\Scripts\python.exe" main.py update apply
+
+:after_run
 set "EXIT_CODE=%errorlevel%"
 echo.
 if "%EXIT_CODE%"=="0" goto :ok

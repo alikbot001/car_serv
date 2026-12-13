@@ -3,8 +3,20 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+PY="python3"
 if [ -x ".venv/bin/python" ]; then
-    exec .venv/bin/python -m cardinal.core.updater --apply "$@"
-else
-    exec python3 -m cardinal.core.updater --apply "$@"
+    PY=".venv/bin/python"
 fi
+
+if [ $# -eq 0 ]; then
+    exec "$PY" main.py update apply
+fi
+
+case "$1" in
+    check|apply|--check|--apply)
+        exec "$PY" main.py update "$@"
+        ;;
+    *)
+        exec "$PY" main.py update apply "$@"
+        ;;
+esac

@@ -581,7 +581,14 @@ def apply_update(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Автообновление Starvell Cardinal")
-    mode = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=("check", "apply"),
+        default=None,
+        help="действие: check (проверить) или apply (установить обновление)",
+    )
+    mode = parser.add_mutually_exclusive_group(required=False)
     mode.add_argument("--check", action="store_true", help="проверить наличие обновлений")
     mode.add_argument("--apply", action="store_true", help="скачать и установить обновление")
     parser.add_argument(
@@ -590,9 +597,16 @@ def main(argv: list[str] | None = None) -> int:
         help="не запускать pip install при изменении requirements.txt",
     )
     args = parser.parse_args(argv)
+    if args.action == "check" and args.apply:
+        parser.error("нельзя одновременно указать 'check' и '--apply'")
+    if args.action == "apply" and args.check:
+        parser.error("нельзя одновременно указать 'apply' и '--check'")
+    if args.action is None and not args.check and not args.apply:
+        parser.error("укажите действие: check/apply или --check/--apply")
+    is_check = bool(args.check or args.action == "check")
     root = PROJECT_ROOT
 
-    if args.check:
+    if is_check:
         res = check_for_updates(root)
         if not res["ok"]:
             print(f"[ОШИБКА] {res['error']}", file=sys.stderr)

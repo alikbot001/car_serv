@@ -69,7 +69,7 @@ class OrdersScreensMixin:
             snip_val = _esc(_trim_text(snippet, 36)) if snippet else "—"
             kv_rows.append((f"{badge}<b>{_esc(display_name)}</b>", snip_val))
             btn_prefix = "🔵 " if unread > 0 else "💬 "
-            kb.add(_btn(f"{btn_prefix}{_trim_text(display_name, 24)}", f"sc:ch:{sid}"))
+            kb.add(_btn(f"{btn_prefix}{_trim_text(display_name, 15)}", f"sc:ch:{sid}"))
 
         header = f"💬 <b>Чаты Starvell ({total})</b> · стр. {page + 1}/{pages}"
         body = rich_kv_table(kv_rows) if kv_rows else "Активных чатов нет."
@@ -86,7 +86,7 @@ class OrdersScreensMixin:
 
         kb.add(
             _btn("🔄 Обновить", "sc:chats:r"),
-            _btn("⬅️ Назад", "sc:main"),
+            _btn("◀ Назад", "sc:main"),
         )
         return text, kb
 
@@ -96,7 +96,7 @@ class OrdersScreensMixin:
         chat_id = self.store.chat_id_by_short(sid)
         if not chat_id:
             kb = InlineKeyboardMarkup(row_width=1)
-            kb.add(_btn("⬅️ К чатам", "sc:chats"))
+            kb.add(_btn("◀ Назад", "sc:chats"))
             return "⚠️ Чат не найден. Обновите список чатов.", kb
 
         peer_id, peer_name = self._chat_peer_info(None, chat_id)
@@ -168,7 +168,7 @@ class OrdersScreensMixin:
             _btn("✅ Прочитано", f"sc:cread:{sid}"),
             _btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"),
         )
-        kb.add(_btn("⬅️ К чатам", "sc:chats"))
+        kb.add(_btn("◀ Назад", "sc:chats"))
         return text, kb
 
     def orders_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
@@ -215,12 +215,13 @@ class OrdersScreensMixin:
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn("🔄 Обновить", "sc:orders:r"),
-            _btn("⬅️ Назад", "sc:main"),
+            _btn("◀ Назад", "sc:profile"),
         )
         return text, kb
 
     def _handle_orders_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
         if data == "sc:chats":
+            self.safe_answer_cbq(call.id)
             text, kb = self.chats_text_and_kb(page=0, refresh=False)
             self._send_section_card(
                 cid,
@@ -236,6 +237,7 @@ class OrdersScreensMixin:
             return True
 
         if data == "sc:chats:r":
+            self.safe_answer_cbq(call.id)
             text, kb = self.chats_text_and_kb(page=0, refresh=True)
             self._send_section_card(
                 cid,
@@ -251,6 +253,7 @@ class OrdersScreensMixin:
             return True
 
         if data.startswith("sc:chats:p:"):
+            self.safe_answer_cbq(call.id)
             try:
                 page = int(data.split(":", 3)[3])
             except ValueError:
@@ -270,6 +273,7 @@ class OrdersScreensMixin:
             return True
 
         if data in ("sc:orders", "sc:orders:r"):
+            self.safe_answer_cbq(call.id)
             text, kb = self.orders_text_and_kb(refresh=(data == "sc:orders:r"))
             today_cnt = 0
             if hasattr(self.store, "order_period_stats"):
@@ -298,6 +302,7 @@ class OrdersScreensMixin:
             except ValueError:
                 self._safe_answer(call.id, "⚠️ Неверный чат")
                 return True
+            self.safe_answer_cbq(call.id)
             text, kb = self.chat_view_text_and_kb(sid)
             self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
             return True
@@ -348,15 +353,14 @@ class OrdersScreensMixin:
             if not meta or not meta.get("order_id"):
                 self._safe_answer(call.id, "⚠️ Заказ не найден")
                 return True
+            self.safe_answer_cbq(call.id)
             try:
                 self.cardinal.api.mark_seller_completed(meta["order_id"])
             except Exception as exc:
                 log.warning("mark_seller_completed(%s) error: %s", meta["order_id"], exc)
-                self._safe_answer(
-                    call.id,
-                    f"⚠️ Не удалось подтвердить заказ: {_trim_text(format_user_error(exc), 160)}",
-                    show_alert=True,
-                )
+                text, kb = self._order_alert_text_and_kb(osid, meta, status_note="")
+                err_html = f"{text}\n\n⚠️ <b>Не удалось подтвердить заказ:</b> {_esc(format_user_error(exc))}"
+                self._safe_edit(err_html, cid, mid, reply_markup=kb, msg=call.message)
                 return True
             try:
                 if hasattr(self.store, "update_order_status"):
@@ -421,6 +425,7 @@ class OrdersScreensMixin:
             if not meta or not meta.get("order_id"):
                 self._safe_answer(call.id, "⚠️ Заказ не найден")
                 return True
+            self.safe_answer_cbq(call.id)
             oid = str(meta["order_id"])
             try:
                 self.cardinal.api.refund(oid)

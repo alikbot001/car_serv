@@ -14,7 +14,7 @@
     python main.py unbind <offerId>
     python main.py sync [offerId]
     python main.py check <plugin.py>             # совместимость файла плагина
-    python main.py update [--check | --apply]    # проверка и установка обновлений
+    python main.py update [check|apply]          # проверка и установка обновлений (--check / --apply)
     python main.py poll [--once] [--interval 10]
 """
 from __future__ import annotations
@@ -566,8 +566,16 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_update(args: argparse.Namespace) -> int:
     from cardinal.core.updater import main as updater_main
 
+    action = getattr(args, "action", None)
+    if action == "check" and args.apply:
+        print("ошибка: нельзя одновременно указать 'check' и '--apply'", file=sys.stderr)
+        return 2
+    if action == "apply" and args.check:
+        print("ошибка: нельзя одновременно указать 'apply' и '--check'", file=sys.stderr)
+        return 2
+
     upd_argv: list[str] = []
-    if args.apply:
+    if args.apply or action == "apply":
         upd_argv.append("--apply")
     else:
         upd_argv.append("--check")
@@ -736,6 +744,13 @@ def main(argv: list[str] | None = None) -> int:
     check.set_defaults(func=cmd_check)
 
     upd = sub.add_parser("update", help="проверить или установить обновление Starvell Cardinal")
+    upd.add_argument(
+        "action",
+        nargs="?",
+        choices=("check", "apply"),
+        default=None,
+        help="действие: check (проверить, по умолчанию) или apply (установить обновление)",
+    )
     upd_mode = upd.add_mutually_exclusive_group(required=False)
     upd_mode.add_argument("--check", action="store_true", help="проверить наличие обновлений (по умолчанию)")
     upd_mode.add_argument("--apply", action="store_true", help="скачать и установить обновление")

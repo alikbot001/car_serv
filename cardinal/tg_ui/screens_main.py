@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cardinal.api.seller_api import kopeks_to_rub
 from cardinal.tg_ui import kit as _ui_kit
@@ -448,6 +448,7 @@ class MainScreensMixin:
         title: str,
         badge_text: str = "",
         brand: str = "STARVELL CARDINAL",
+        rows: Sequence[tuple[Any, ...]] = (),
         msg: Any = None,
         msg_id: int | None = None,
         call_id: str | None = None,
@@ -464,6 +465,7 @@ class MainScreensMixin:
                     brand=brand,
                     title=title,
                     badge_text=badge_text,
+                    rows=rows,
                 )
             except Exception as exc:
                 log.debug("render_section_banner(%s) err: %s", bg_theme, exc)
@@ -643,7 +645,7 @@ class MainScreensMixin:
             _btn("🛒 Заказы", "sc:orders", style="primary"),
             _btn("🔄 Обновить", "sc:profile:r"),
         )
-        kb.add(_btn("⬅️ Назад", "sc:main"))
+        kb.add(_btn("◀ Назад", "sc:main"))
         return caption, kb
 
     def sys_text_and_kb(self, refresh: bool = False) -> tuple[str, Any]:
@@ -721,7 +723,7 @@ class MainScreensMixin:
         ]
 
         plugin_entries: list[str] = []
-        accounted_cmds: set[str] = {"start", "menu", "profile", "help", "cancel", "plugins", "restart"}
+        accounted_cmds: set[str] = {"start", "menu", "profile", "help", "cancel", "plugins", "restart", "update", "update_check"}
 
         host = getattr(self.cardinal, "host", None)
         loaded_plugins = list(getattr(host, "plugins", []) or []) if host is not None else []
@@ -765,13 +767,15 @@ class MainScreensMixin:
                 ("<code>/menu</code>", "главное меню"),
                 ("<code>/profile</code>", "профиль и баланс"),
                 ("<code>/help</code>", "справка по разделам"),
+                ("<code>/update</code>", "проверить/обновить бота"),
+                ("<code>/update_check</code>", "проверить обновления"),
                 ("<code>/restart</code>", "перезапуск бота"),
                 ("<code>/cancel</code>", "отменить ввод"),
             ])
         )
 
         kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(_btn("⬅️ Назад", "sc:main"))
+        kb.add(_btn("◀ Назад", "sc:main"))
         return "\n".join(lines), kb
 
     def _register_main_commands(self, bot: Any) -> None:
@@ -846,7 +850,7 @@ class MainScreensMixin:
                     from telebot.types import InlineKeyboardMarkup
 
                     kb = InlineKeyboardMarkup(row_width=1)
-                    kb.add(_btn("⬅️ В меню", "sc:main", style="primary"))
+                    kb.add(_btn("◀ В меню", "sc:main", style="primary"))
                     self._safe_reply(msg, "✅ Ввод отменён.", reply_markup=kb)
                 else:
                     self._safe_reply(msg, "Нет активного ввода.")
@@ -873,6 +877,25 @@ class MainScreensMixin:
                 )
 
             self._guard_message_handler("cmd_restart", msg, _run)
+
+        @bot.message_handler(commands=["update", "update_check"])
+        def _cmd_update(msg):
+            if not self._is_admin(msg):
+                return
+
+            def _run() -> None:
+                uid = self._extract_user_id(msg, msg.chat.id)
+                self._clear_state(msg.chat.id, uid)
+                raw_txt = str(getattr(msg, "text", "") or "").strip()
+                parts = raw_txt.split(maxsplit=1)
+                cmd_name = parts[0].lstrip("/").split("@", 1)[0].lower() if parts else "update"
+                arg_str = parts[1].strip().lower() if len(parts) > 1 else ""
+                # Both /update_check, /update check, and /update (or /update apply) open
+                # the Updates card via a non-blocking check without mutating silently.
+                _is_check_only = (cmd_name == "update_check") or arg_str.startswith("check")
+                self._start_update_check(msg.chat.id, msg=None, msg_id=None, check_only=_is_check_only)
+
+            self._guard_message_handler("cmd_update", msg, _run)
 
     def _handle_main_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
         if data == "sc:main":
@@ -932,7 +955,9 @@ class MainScreensMixin:
                 )
                 return True
             if target == "plugins":
+                total_plg = len(self._plugins_cache)
                 active_plg = sum(1 for _, is_act in self._plugins_cache if is_act)
+                disabled_plg = total_plg - active_plg
                 self._send_section_card(
                     cid,
                     text,
@@ -940,6 +965,11 @@ class MainScreensMixin:
                     bg_theme="plugins",
                     title="Плагины",
                     badge_text=f"{active_plg} подключено",
+                    rows=(
+                        ("Всего плагинов", str(total_plg)),
+                        ("Активных", f"{active_plg} / {total_plg}", "#4ADE80" if active_plg > 0 else "#CBD5E1"),
+                        ("Отключённых", str(disabled_plg), "#F87171" if disabled_plg > 0 else "#CBD5E1"),
+                    ),
                     msg=call.message,
                     msg_id=mid,
                     call_id=call.id,
@@ -975,7 +1005,25 @@ class MainScreensMixin:
                     call_id=call.id,
                 )
                 return True
+            if target == "auto":
+                cfg_rows_fn = getattr(self, "_settings_banner_rows", None)
+                cfg_rows = cfg_rows_fn() if callable(cfg_rows_fn) else ()
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="settings",
+                    title="Автоматика",
+                    badge_text="АВТО",
+                    rows=cfg_rows,
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
             if target in ("cfg", "settings"):
+                cfg_rows_fn = getattr(self, "_settings_banner_rows", None)
+                cfg_rows = cfg_rows_fn() if callable(cfg_rows_fn) else ()
                 self._send_section_card(
                     cid,
                     text,
@@ -983,6 +1031,7 @@ class MainScreensMixin:
                     bg_theme="settings",
                     title="Настройки",
                     badge_text=f"v{STARVELL_VERSION}",
+                    rows=cfg_rows,
                     msg=call.message,
                     msg_id=mid,
                     call_id=call.id,

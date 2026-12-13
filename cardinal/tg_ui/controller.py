@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Callable
 
 from cardinal.core import updater as starvell_updater
@@ -135,8 +136,12 @@ class StarvellTGControl(
         self._bg_lock = threading.Lock()
         self._bg_stop = threading.Event()
         self._bg_started = False
+        self._answered_cbqs: OrderedDict[str, float] = OrderedDict()
         self._update_lock = threading.Lock()
         self._update_inflight = False
+        self._update_check_lock = threading.Lock()
+        self._update_check_inflight = False
+        self._last_update_check: tuple[float, dict[str, Any]] | None = None
         self._restart_lock = threading.Lock()
         self._restart_inflight = False
         self._next_bump_attempt_ts: float = 0.0
@@ -279,13 +284,33 @@ class StarvellTGControl(
         self.store.set(f"review_tpl_{stars}", value)
         self.store.set(f"review_reply_{stars}", value)
 
+    def _is_cbq_answered(self, call_id: str | None) -> bool:
+        if not call_id:
+            return False
+        cbq_store = getattr(self, "_answered_cbqs", None)
+        if cbq_store is None:
+            return False
+        with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+            return str(call_id) in cbq_store
+
     def _safe_answer(self, call_id: str | None, text: str = "", show_alert: bool = False) -> None:
         if self._is_headless() or not call_id:
             return
+        cid_key = str(call_id)
+        cbq_store = getattr(self, "_answered_cbqs", None)
+        if cbq_store is not None:
+            with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                if cid_key in cbq_store:
+                    return
+                cbq_store[cid_key] = time.monotonic()
+                while len(cbq_store) > 512:
+                    cbq_store.popitem(last=False)
         try:
             self.bot.answer_callback_query(call_id, text[:190] if text else None, show_alert=show_alert)
         except Exception:
             pass
+
+    safe_answer_cbq = _safe_answer
 
     def _safe_delete(self, chat_id: int, message_id: int) -> None:
         if self._is_headless():
@@ -363,6 +388,7 @@ class StarvellTGControl(
                 call_id=call_id,
             )
             return
+        eff_call_id = None if self._is_cbq_answered(call_id) else call_id
         safe_text = _truncate_html(text, 4096)
         safe_edit_text(
             self.bot,
@@ -371,7 +397,7 @@ class StarvellTGControl(
             reply_markup=reply_markup,
             msg=msg,
             msg_id=message_id,
-            call_id=call_id,
+            call_id=eff_call_id,
         )
 
     def _deliver_rich_card(
@@ -691,6 +717,10 @@ class StarvellTGControl(
             return self.plugins_text_and_kb(self._plugins_page)
         if name in ("cfg", "settings"):
             return self.cfg_text_and_kb()
+        if name == "auto":
+            return self.auto_text_and_kb()
+        if name == "upd":
+            return self.update_text_and_kb()
         if name == "orders":
             return self.orders_text_and_kb()
         if name == "rev":
@@ -757,6 +787,15 @@ class StarvellTGControl(
             if not _is_fsm_enter:
                 self._clear_state(cid, uid)
 
+            _slow_exact = (
+                "sc:upd", "sc:main", "sc:main:r", "sc:profile", "sc:profile:r",
+                "sc:sys", "sc:sys:r", "sc:offers", "sc:offers:r",
+                "sc:chats", "sc:chats:r", "sc:orders", "sc:orders:r",
+            )
+            _slow_prefixes = ("sc:offers:p:", "sc:chats:p:", "sc:ch:", "sc:ot:", "sc:oc:ok:", "sc:or:ok:")
+            if data in _slow_exact or data.startswith(_slow_prefixes):
+                self.safe_answer_cbq(call.id)
+
             for handler in cb_handlers:
                 try:
                     if handler(call, data, cid, mid, uid):
@@ -768,7 +807,14 @@ class StarvellTGControl(
                         data,
                         _redact_secrets(str(exc)),
                     )
-                    self._safe_answer(call.id, f"⚠️ {format_user_error(exc)}"[:190], show_alert=True)
+                    err_text = f"⚠️ {format_user_error(exc)}"[:190]
+                    if not self._is_cbq_answered(call.id):
+                        self._safe_answer(call.id, err_text, show_alert=True)
+                    else:
+                        try:
+                            self._safe_edit(f"⚠️ <b>Ошибка:</b> {_esc(format_user_error(exc))}", cid, mid, msg=call.message)
+                        except Exception:
+                            pass
                     return
 
             self._safe_answer(call.id)
@@ -870,8 +916,10 @@ class StarvellTGControl(
                 BotCommand("help", "Справка по разделам и плагинам"),
                 BotCommand("cancel", "Отменить текущий ввод"),
                 BotCommand("restart", "Перезапустить бота"),
+                BotCommand("update", "Проверить и установить обновления"),
+                BotCommand("update_check", "Проверить наличие обновлений"),
             ]
-            seen = {"menu", "profile", "help", "cancel", "restart"}
+            seen = {"menu", "profile", "help", "cancel", "restart", "update", "update_check"}
             hidden = {
                 str(h or "").lstrip("/").strip().lower()
                 for h in (getattr(self.tg, "hidden_commands", None) or ())

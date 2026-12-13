@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import html as _html
 import io
 import json
@@ -179,65 +180,79 @@ _TG_CAPTION_LIMIT = 1024
 _THEME_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _BG_IMAGE_CACHE_MAX = 12
 _BG_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int], Any] = OrderedDict()
+_BLADE_MASK_CACHE_MAX = 8
+_BLADE_MASK_CACHE: OrderedDict[tuple[int, int, int, int], tuple[Any, Any, Any]] = OrderedDict()
+_BLADE_BASE_CACHE_MAX = 12
+_BLADE_BASE_CACHE: OrderedDict[tuple[str, int, int, int, int, int], Any] = OrderedDict()
 _SECTION_BANNER_CACHE_MAX = 24
-_SECTION_BANNER_CACHE: OrderedDict[tuple[str, str, str, str, str, str, str], bytes] = OrderedDict()
+_SECTION_BANNER_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 _BANNER_WIDTH = _CARD_WIDTH
 _BANNER_HEIGHT = 720  # Native 1:1 Retina 1280x720 matching emerald-silk 3D assets
+_BLADE_ZONE_X1 = 1236
 
 _THEME_META: dict[str, dict[str, Any]] = {
     "cardinal": {
         "accent": "#E2C275",
         "accent2": "#34D399",
         "subtitle": "STARVELL AUTOMATION SUITE",
-        "spark_seed": (0.28, 0.34, 0.31, 0.48, 0.44, 0.62, 0.58, 0.76, 0.88),
+        "blade_top_x": 568,
+        "blade_bot_x": 512,
     },
     "autogifts": {
         "accent": "#E2C275",
         "accent2": "#4ADE80",
         "subtitle": "TELEGRAM GIFTS & STARS",
-        "spark_seed": (0.24, 0.38, 0.33, 0.52, 0.60, 0.54, 0.72, 0.70, 0.86),
+        "blade_top_x": 676,
+        "blade_bot_x": 620,
     },
     "reseller": {
         "accent": "#E2C275",
         "accent2": "#34D399",
         "subtitle": "MULTI-SUPPLIER RESELLER HUB",
-        "spark_seed": (0.22, 0.30, 0.44, 0.40, 0.56, 0.66, 0.61, 0.80, 0.90),
+        "blade_top_x": 660,
+        "blade_bot_x": 604,
     },
     "chats": {
         "accent": "#E2C275",
         "accent2": "#34D399",
         "subtitle": "DIRECT MESSAGING HUB",
-        "spark_seed": (0.30, 0.42, 0.38, 0.56, 0.52, 0.70, 0.66, 0.82, 0.88),
+        "blade_top_x": 644,
+        "blade_bot_x": 588,
     },
     "settings": {
         "accent": "#E2C275",
         "accent2": "#34D399",
         "subtitle": "SYSTEM CONFIGURATION",
-        "spark_seed": (0.26, 0.32, 0.36, 0.46, 0.50, 0.58, 0.64, 0.74, 0.82),
+        "blade_top_x": 568,
+        "blade_bot_x": 512,
     },
     "orders": {
         "accent": "#E2C275",
         "accent2": "#4ADE80",
         "subtitle": "ORDER MANAGEMENT",
-        "spark_seed": (0.25, 0.36, 0.42, 0.48, 0.58, 0.64, 0.72, 0.80, 0.92),
+        "blade_top_x": 568,
+        "blade_bot_x": 512,
     },
     "plugins": {
         "accent": "#E2C275",
         "accent2": "#34D399",
         "subtitle": "PLUGIN ECOSYSTEM",
-        "spark_seed": (0.28, 0.35, 0.40, 0.52, 0.55, 0.66, 0.70, 0.78, 0.86),
+        "blade_top_x": 648,
+        "blade_bot_x": 592,
     },
     "accounts": {
         "accent": "#E2C275",
         "accent2": "#4ADE80",
         "subtitle": "VIP ACCOUNTS & SESSIONS",
-        "spark_seed": (0.30, 0.34, 0.44, 0.46, 0.56, 0.62, 0.68, 0.76, 0.84),
+        "blade_top_x": 614,
+        "blade_bot_x": 558,
     },
     "stats": {
         "accent": "#E2C275",
         "accent2": "#34D399",
         "subtitle": "REVENUE & ANALYTICS",
-        "spark_seed": (0.20, 0.32, 0.38, 0.50, 0.62, 0.68, 0.78, 0.86, 0.94),
+        "blade_top_x": 568,
+        "blade_bot_x": 512,
     },
 }
 
@@ -790,6 +805,7 @@ _BADGE_TONE_COLORS: dict[str, str] = {
     "red": "#F87171",
     "info": "#7DD3FC",
     "blue": "#7DD3FC",
+    "primary": "#7DD3FC",
     "neutral": "#CBD5E1",
 }
 
@@ -820,9 +836,22 @@ def _lift_banner_color(color_hex: str) -> str:
     return color_hex or "#FFFFFF"
 
 
+def _is_hex_color(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s.startswith("#") or len(s) not in (4, 7):
+        return False
+    try:
+        int(s[1:], 16)
+        return True
+    except ValueError:
+        return False
+
+
 def _resolve_badge_tone_color(badge_tone: str, accent_hex: str = "#E2C275") -> str:
     raw = (badge_tone or "accent").strip()
-    if raw.startswith("#") and len(raw) in (4, 7):
+    if _is_hex_color(raw):
         return _lift_banner_color(raw)
     low = raw.lower()
     if low == "accent":
@@ -868,7 +897,204 @@ def _create_fallback_emerald_canvas(width: int = _BANNER_WIDTH, height: int = _B
         g = int(round(36 + 26 * (1.0 - t)))
         b = int(round(26 + 18 * (1.0 - t)))
         px[x, 0] = (r, g, b)
-    return strip.resize((width, height), resample=Image.NEAREST).convert("RGBA")
+    resized = strip.resize((width, height), resample=Image.NEAREST)
+    strip.close()
+    rgba = resized.convert("RGBA")
+    resized.close()
+    return rgba
+
+
+def _get_blade_geometry(
+    width: int,
+    height: int,
+    blade_top_x: int,
+    blade_bot_x: int,
+) -> tuple[Any, Any, Any]:
+    """Возвращает 2x supersampled (mask, shadow, edge) для Split Blade с LRU-кэшированием и .close()."""
+    key = (int(width), int(height), int(blade_top_x), int(blade_bot_x))
+    with _CACHE_LOCK:
+        cached = _BLADE_MASK_CACHE.get(key)
+        if cached is not None:
+            _BLADE_MASK_CACHE.move_to_end(key)
+            return cached
+
+    from PIL import Image, ImageDraw, ImageFilter
+
+    ss = 2
+    hi_w = width * ss
+    hi_h = height * ss
+    tx = blade_top_x * ss
+    bx = blade_bot_x * ss
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+
+    # 1. 2x supersampled anti-aliased polygon mask for right-side frosted blade
+    hi_mask = Image.new("L", (hi_w, hi_h), 0)
+    md = ImageDraw.Draw(hi_mask)
+    md.polygon([(tx, 0), (hi_w, 0), (hi_w, hi_h), (bx, hi_h)], fill=255)
+    mask = hi_mask.resize((width, height), resample)
+    hi_mask.close()
+
+    # 2. Soft left-cast drop shadow along the diagonal cut (GaussianBlur 14)
+    shadow_raw = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow_raw)
+    sd.polygon(
+        [
+            (blade_top_x - 8, -24),
+            (blade_top_x + 14, -24),
+            (blade_bot_x + 14, height + 24),
+            (blade_bot_x - 8, height + 24),
+        ],
+        fill=(0, 8, 6, 130),
+    )
+    shadow = shadow_raw.filter(ImageFilter.GaussianBlur(radius=14))
+    shadow_raw.close()
+
+    # 3. 2x supersampled champagne-gold diagonal edge line (glow + core + bright highlight)
+    hi_edge = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
+    ed = ImageDraw.Draw(hi_edge)
+    edge_pts = [(tx, -12), (bx, hi_h + 12)]
+    ed.line(edge_pts, fill=(212, 175, 55, 55), width=10)
+    ed.line(edge_pts, fill=(226, 194, 117, 235), width=4)
+    ed.line(edge_pts, fill=(255, 244, 214, 170), width=2)
+    edge = hi_edge.resize((width, height), resample)
+    hi_edge.close()
+
+    result = (mask, shadow, edge)
+    with _CACHE_LOCK:
+        prev = _BLADE_MASK_CACHE.get(key)
+        if prev is not None:
+            for im in result:
+                try:
+                    im.close()
+                except Exception:
+                    pass
+            _BLADE_MASK_CACHE.move_to_end(key)
+            return prev
+        _BLADE_MASK_CACHE[key] = result
+        _BLADE_MASK_CACHE.move_to_end(key)
+        while len(_BLADE_MASK_CACHE) > _BLADE_MASK_CACHE_MAX:
+            _, evicted = _BLADE_MASK_CACHE.popitem(last=False)
+            for im in evicted:
+                try:
+                    im.close()
+                except Exception:
+                    pass
+    return result
+
+
+def _load_split_blade_base(
+    bg_theme: str,
+    width: int = _BANNER_WIDTH,
+    height: int = _BANNER_HEIGHT,
+    *,
+    fallback_emerald: bool = False,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Строит и кэширует базовый 1280x720 RGBA Split Blade слой с нетронутой левой 3D-иконкой."""
+    safe_theme = _THEME_SAFE_RE.sub("", str(bg_theme or "").strip().lower())
+    meta = _THEME_META.get(safe_theme, _THEME_META["cardinal"])
+    blade_top_x = int(meta.get("blade_top_x", 568))
+    blade_bot_x = int(meta.get("blade_bot_x", 512))
+
+    bg_path = (_ASSETS_DIR / f"bg_{safe_theme}.jpg") if safe_theme else None
+    has_file = bool(bg_path is not None and bg_path.is_file())
+    if not has_file and not fallback_emerald:
+        return None, meta
+
+    try:
+        from PIL import Image, ImageFilter
+
+        if has_file and bg_path is not None:
+            path_key = str(bg_path)
+            mtime_ns = bg_path.stat().st_mtime_ns
+        else:
+            path_key = f"__fallback_emerald__:{safe_theme or 'cardinal'}"
+            mtime_ns = 0
+
+        cache_key = (path_key, mtime_ns, int(width), int(height), blade_top_x, blade_bot_x)
+        with _CACHE_LOCK:
+            cached = _BLADE_BASE_CACHE.get(cache_key)
+            if cached is not None:
+                _BLADE_BASE_CACHE.move_to_end(cache_key)
+                return cached.copy(), meta
+
+        if has_file and bg_path is not None:
+            with Image.open(bg_path) as raw_img:
+                base_rgb = raw_img.convert("RGB")
+            sw, sh = base_rgb.size
+            if sw <= 0 or sh <= 0:
+                base_rgb.close()
+                return None, meta
+            if sw == width and sh == height:
+                left_rgba = base_rgb.convert("RGBA")
+                base_rgb.close()
+            else:
+                scale = max(width / float(sw), height / float(sh))
+                new_w = max(width, int(round(sw * scale)))
+                new_h = max(height, int(round(sh * scale)))
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                resized = base_rgb.resize((new_w, new_h), resample)
+                base_rgb.close()
+                left = max(0, (new_w - width) // 2)
+                top = max(0, (new_h - height) // 2)
+                cropped = resized.crop((left, top, left + width, top + height))
+                resized.close()
+                left_rgba = cropped.convert("RGBA")
+                cropped.close()
+        else:
+            left_rgba = _create_fallback_emerald_canvas(width, height)
+
+        mask, shadow, edge = _get_blade_geometry(width, height, blade_top_x, blade_bot_x)
+
+        # Frosted emerald glass blade: GaussianBlur(18) + deep obsidian-emerald tint + vertical specular sheen
+        blurred = left_rgba.filter(ImageFilter.GaussianBlur(radius=18))
+        tint = Image.new("RGBA", (width, height), (6, 20, 16, 178))
+        frosted_tinted = Image.alpha_composite(blurred, tint)
+        blurred.close()
+        tint.close()
+
+        sheen_strip = Image.new("RGBA", (1, height), (0, 0, 0, 0))
+        spx = sheen_strip.load()
+        for y in range(height):
+            t = y / float(max(1, height - 1))
+            if t < 0.45:
+                a = int(round(18.0 * ((1.0 - t / 0.45) ** 1.6)))
+                spx[0, y] = (232, 255, 246, a)
+            elif t > 0.80:
+                a = int(round(8.0 * ((t - 0.80) / 0.20)))
+                spx[0, y] = (212, 175, 55, a)
+        sheen = sheen_strip.resize((width, height), resample=Image.NEAREST)
+        sheen_strip.close()
+        frosted = Image.alpha_composite(frosted_tinted, sheen)
+        frosted_tinted.close()
+        sheen.close()
+
+        # Composite: untouched left 3D artwork -> soft left-cast drop shadow -> frosted right blade -> gold diagonal edge
+        with_shadow = Image.alpha_composite(left_rgba, shadow)
+        left_rgba.close()
+        with_blade = Image.composite(frosted, with_shadow, mask)
+        frosted.close()
+        with_shadow.close()
+        final_base = Image.alpha_composite(with_blade, edge)
+        with_blade.close()
+
+        with _CACHE_LOCK:
+            prev = _BLADE_BASE_CACHE.get(cache_key)
+            if prev is not None:
+                final_base.close()
+                _BLADE_BASE_CACHE.move_to_end(cache_key)
+                return prev.copy(), meta
+            _BLADE_BASE_CACHE[cache_key] = final_base
+            _BLADE_BASE_CACHE.move_to_end(cache_key)
+            while len(_BLADE_BASE_CACHE) > _BLADE_BASE_CACHE_MAX:
+                _, evicted = _BLADE_BASE_CACHE.popitem(last=False)
+                try:
+                    evicted.close()
+                except Exception:
+                    pass
+            return final_base.copy(), meta
+    except Exception as exc:
+        log.debug("split blade base load failed (%s): %s", bg_theme, exc)
+        return None, meta
 
 
 def _load_theme_background(
@@ -878,320 +1104,180 @@ def _load_theme_background(
     *,
     hero_height: int = 0,
 ) -> Any | None:
-    """Загружает нативный 1280x720 арт bg_<theme>.jpg и накладывает мягкий градиент с x=460."""
-    del hero_height  # Сохранено для обратной совместимости сигнатуры
+    """Обратная совместимость: возвращает базовый Split Blade холст для bg_<theme>.jpg."""
+    del hero_height
     if not bg_theme:
         return None
-    safe_theme = _THEME_SAFE_RE.sub("", str(bg_theme).strip().lower())
-    if not safe_theme:
+    canvas, _ = _load_split_blade_base(bg_theme, width, height, fallback_emerald=False)
+    return canvas
+
+
+def _normalize_hud_row(raw_row: tuple[Any, ...]) -> tuple[str, str, str, str] | None:
+    """Нормализует 2-, 3- или 4-кортеж строки в (label, primary_val, secondary_val, value_color)."""
+    if not isinstance(raw_row, (tuple, list)) or not raw_row:
         return None
-    bg_path = _ASSETS_DIR / f"bg_{safe_theme}.jpg"
-    if not bg_path.is_file():
-        return None
-    try:
-        from PIL import Image
+    lbl = _sanitize_card_text(raw_row[0]) if len(raw_row) > 0 else ""
+    c1 = _sanitize_card_text(raw_row[1]) if len(raw_row) > 1 else ""
+    c2 = ""
+    col = "#FFFFFF"
 
-        mtime = bg_path.stat().st_mtime_ns
-        cache_key = (str(bg_path), mtime, int(width), int(height))
-        with _CACHE_LOCK:
-            cached_canvas = _BG_IMAGE_CACHE.get(cache_key)
-            if cached_canvas is not None:
-                _BG_IMAGE_CACHE.move_to_end(cache_key)
-                return cached_canvas.copy()
-
-        with Image.open(bg_path) as raw_img:
-            base_img = raw_img.convert("RGB")
-
-        sw, sh = base_img.size
-        if sw <= 0 or sh <= 0:
-            return None
-
-        if sw == width and sh == height:
-            # Нативный 1:1 Retina холст 1280x720 — ZERO downscale blur!
-            cropped = base_img.convert("RGBA")
+    if len(raw_row) >= 4:
+        c2 = _sanitize_card_text(raw_row[2])
+        if raw_row[3]:
+            col = _lift_banner_color(str(raw_row[3]))
+    elif len(raw_row) == 3:
+        if _is_hex_color(raw_row[2]):
+            col = _lift_banner_color(str(raw_row[2]))
         else:
-            scale = max(width / float(sw), height / float(sh))
-            new_w = max(width, int(round(sw * scale)))
-            new_h = max(height, int(round(sh * scale)))
-            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-            resized = base_img.resize((new_w, new_h), resample)
-            left = max(0, (new_w - width) // 2)
-            top = max(0, (new_h - height) // 2)
-            cropped = resized.crop((left, top, left + width, top + height)).convert("RGBA")
+            c2 = _sanitize_card_text(raw_row[2])
 
-        # Плавный обсидианово-изумрудный виньеточный градиент читаемости:
-        # — x <= 435px: alpha = 0 (левый 3D hero-объект 100% чёткий, яркий и нетронутый);
-        # — 435px .. 680px: плавный smoothstep 0 -> 134 (мягкий вход в правую зону с x >= 475);
-        # — 680px .. 1280px: бархатный довод 134 -> 162 для максимального контраста текста и стекла.
-        grad_w = width
-        alpha_strip = Image.new("L", (grad_w, 1), 0)
-        apx = alpha_strip.load()
-        fade_start = width * (435.0 / 1280.0)
-        fade_mid = width * (680.0 / 1280.0)
-        fade_span = max(1.0, fade_mid - fade_start)
-        tail_span = max(1.0, width - fade_mid)
-
-        for x in range(grad_w):
-            if x <= fade_start:
-                a = 0
-            elif x <= fade_mid:
-                t = (x - fade_start) / fade_span
-                eased = t * t * (3.0 - 2.0 * t)
-                a = int(round(134.0 * eased))
-            else:
-                t2 = (x - fade_mid) / tail_span
-                a = int(round(134.0 + 28.0 * t2))
-            apx[x, 0] = a
-
-        alpha_mask = alpha_strip.resize((width, height), resample=Image.NEAREST)
-        overlay = Image.new("RGBA", (width, height), (4, 14, 11, 255))
-        overlay.putalpha(alpha_mask)
-        composited = Image.alpha_composite(cropped, overlay)
-        alpha_strip.close()
-        alpha_mask.close()
-        overlay.close()
-        cropped.close()
-        base_img.close()
-
-        with _CACHE_LOCK:
-            _BG_IMAGE_CACHE[cache_key] = composited
-            _BG_IMAGE_CACHE.move_to_end(cache_key)
-            while len(_BG_IMAGE_CACHE) > _BG_IMAGE_CACHE_MAX:
-                _, evicted = _BG_IMAGE_CACHE.popitem(last=False)
-                try:
-                    evicted.close()
-                except Exception:
-                    pass
-        return composited.copy()
-    except Exception as exc:
-        log.debug("theme background load failed (%s): %s", bg_theme, exc)
+    if not lbl and not c1 and not c2:
         return None
 
+    primary = c1 or c2
+    secondary = ""
+    if c1 and c2 and c2 != c1:
+        low_c2 = c2.lower()
+        if low_c2.startswith("из "):
+            secondary = f" {c2}"
+        elif low_c2.endswith("нов.") or low_c2.endswith("акт."):
+            secondary = f" ({c2})"
+        else:
+            secondary = f" / {c2}"
 
-def _catmull_rom_points(
-    ctrl: Sequence[tuple[float, float]],
-    steps_per_seg: int = 12,
-) -> list[tuple[float, float]]:
-    """Строит гладкую Catmull-Rom кривую через контрольные точки."""
-    n = len(ctrl)
-    if n < 2:
-        return list(ctrl)
-    pts: list[tuple[float, float]] = []
-    for i in range(n - 1):
-        p0 = ctrl[max(0, i - 1)]
-        p1 = ctrl[i]
-        p2 = ctrl[i + 1]
-        p3 = ctrl[min(n - 1, i + 2)]
-        for s in range(steps_per_seg):
-            t = s / float(steps_per_seg)
-            t2 = t * t
-            t3 = t2 * t
-            x = 0.5 * (
-                (2.0 * p1[0])
-                + (-p0[0] + p2[0]) * t
-                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                (2.0 * p1[1])
-                + (-p0[1] + p2[1]) * t
-                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-            )
-            pts.append((x, y))
-    pts.append(ctrl[-1])
-    return pts
+    return (lbl, primary, secondary, col)
 
 
-def _draw_sparkline(
-    overlay_img: Any,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-    *,
-    seed_vals: Sequence[float],
-    activity_boost: float = 0.0,
-    accent_rgb: tuple[int, int, int] = (226, 194, 117),
-) -> None:
-    """Рисует 2x anti-aliased сияющий спарклайн с градиентной заливкой и светящейся точкой."""
-    if x1 - x0 < 60 or y1 - y0 < 24:
-        return
-    from PIL import Image, ImageDraw
-
-    vals = list(seed_vals) if seed_vals else [0.25, 0.35, 0.30, 0.50, 0.48, 0.68, 0.64, 0.80, 0.88]
-    if activity_boost > 0.0:
-        b = min(0.18, activity_boost)
-        vals = [min(0.95, max(0.12, v + b * (idx / float(max(1, len(vals) - 1))))) for idx, v in enumerate(vals)]
-
-    pad = 20
-    bw = (x1 - x0) + pad * 2
-    bh = (y1 - y0) + pad * 2
-    ss = 2
-    hi_w = bw * ss
-    hi_h = bh * ss
-    hi = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hi)
-
-    span_x = float(x1 - x0 - 16) * ss
-    span_y = float(y1 - y0 - 16) * ss
-    ox = pad * ss
-    oy_bot = (pad + (y1 - y0)) * ss
-    ctrl: list[tuple[float, float]] = []
-    for idx, v in enumerate(vals):
-        px = ox + (span_x * idx) / float(max(1, len(vals) - 1))
-        py = (oy_bot - 8 * ss) - span_y * max(0.08, min(0.95, v))
-        ctrl.append((px, py))
-
-    curve = _catmull_rom_points(ctrl, steps_per_seg=14)
-    if len(curve) < 2:
-        return
-
-    ar, ag, ab = accent_rgb
-    base_y = float(oy_bot)
-
-    # Тонкая базовая направляющая
-    hd.line([(ox, base_y), (ox + (x1 - x0) * ss, base_y)], fill=(255, 255, 255, 26), width=2)
-
-    # Мягкий вертикальный градиент под кривой (маска полигона + линейный вертикальный спад)
-    poly_mask = Image.new("L", (hi_w, hi_h), 0)
-    pm_draw = ImageDraw.Draw(poly_mask)
-    poly = list(curve) + [(curve[-1][0], base_y), (curve[0][0], base_y)]
-    pm_draw.polygon(poly, fill=255)
-
-    min_cy = int(min(p[1] for p in curve))
-    max_cy = int(base_y)
-    grad_strip = Image.new("L", (1, hi_h), 0)
-    gpx = grad_strip.load()
-    span_cy = max(1.0, float(max_cy - min_cy))
-    for gy in range(max(0, min_cy), min(hi_h, max_cy + 1)):
-        ratio = 1.0 - (gy - min_cy) / span_cy
-        gpx[0, gy] = int(round(48.0 * (ratio ** 1.35)))
-    grad_mask = grad_strip.resize((hi_w, hi_h), resample=Image.NEAREST)
-
-    from PIL import ImageChops
-
-    fill_alpha = ImageChops.multiply(poly_mask, grad_mask)
-    fill_layer = Image.new("RGBA", (hi_w, hi_h), (ar, ag, ab, 255))
-    fill_layer.putalpha(fill_alpha)
-    hi_prev = hi
-    hi = Image.alpha_composite(hi_prev, fill_layer)
-    hi_prev.close()
-    poly_mask.close()
-    grad_strip.close()
-    grad_mask.close()
-    fill_alpha.close()
-    fill_layer.close()
-    hd = ImageDraw.Draw(hi)
-
-    # Многослойное свечение кривой: внешний ореол -> шампань-золото -> белое ядро
-    hd.line(curve, fill=(ar, ag, ab, 52), width=18, joint="curve")
-    hd.line(curve, fill=(min(255, ar + 22), min(255, ag + 24), min(255, ab + 40), 148), width=10, joint="curve")
-    hd.line(curve, fill=(255, 252, 242, 248), width=5, joint="curve")
-
-    # Светящаяся финальная точка на правом конце кривой
-    ex, ey = curve[-1]
-    hd.ellipse([ex - 30, ey - 30, ex + 30, ey + 30], fill=(ar, ag, ab, 54))
-    hd.ellipse([ex - 17, ey - 17, ex + 17, ey + 17], fill=(255, 236, 179, 150))
-    hd.ellipse([ex - 9.5, ey - 9.5, ex + 9.5, ey + 9.5], fill=(255, 255, 255, 255))
-
-    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-    smooth = hi.resize((bw, bh), resample)
-    hi.close()
-    overlay_img.alpha_composite(smooth, dest=(x0 - pad, y0 - pad))
-    smooth.close()
-
-
-def _format_hero_label(raw_label: str, header0: str) -> str:
-    """Формирует лаконичный и естественный заголовок главной KPI-метрики."""
-    lbl = raw_label.strip()
-    h0 = header0.strip()
-    low_l = lbl.lower()
-    low_h = h0.lower()
-    if low_l == "заказы" and low_h == "сегодня":
-        return "Заказов сегодня"
-    if low_l == "подарки" and low_h == "сегодня":
-        return "Подарков сегодня"
-    if lbl and h0:
-        return f"{lbl} · {h0}"
-    return lbl or h0 or "Показатель"
-
-
-def _select_summary_items(
+def _collect_hud_rows(
     table_rows: Sequence[tuple[Any, ...]],
     kv_rows: Sequence[tuple[Any, ...]],
     *,
-    max_items: int,
-) -> list[tuple[str, str, str]]:
-    """Отбирает самые ценные телеметрические метрики для стеклянных карточек баннера."""
-    tbl_candidates: list[tuple[int, str, str, str]] = []
-    tbl_priority = ("выруч", "чистая прибыл", "прибыл", "активные лот", "лот", "чат", "успеш", "потрач")
-    for idx, raw_row in enumerate(table_rows[1:] if len(table_rows) > 1 else ()):
-        lbl = _sanitize_card_text(raw_row[0]) if len(raw_row) > 0 else ""
-        c1 = _sanitize_card_text(raw_row[1]) if len(raw_row) > 1 else ""
-        c2 = _sanitize_card_text(raw_row[2]) if len(raw_row) > 2 else ""
-        col = _lift_banner_color(str(raw_row[3])) if len(raw_row) > 3 and raw_row[3] else "#FFFFFF"
-        if not lbl and not c1 and not c2:
-            continue
-        if c1 and c2:
-            low_c2 = c2.lower()
-            if low_c2.startswith("из ") or low_c2.endswith("нов.") or low_c2.endswith("акт."):
-                val = f"{c1} ({c2})"
-            else:
-                val = f"{c1} / {c2}"
-        else:
-            val = c1 or c2
-        prio = len(tbl_priority) + idx
-        low_lbl = lbl.lower()
-        for p_idx, kw in enumerate(tbl_priority):
-            if kw in low_lbl:
-                prio = p_idx
-                break
-        tbl_candidates.append((prio, lbl, val, col))
+    max_rows: int = 4,
+) -> list[tuple[str, str, str, str]]:
+    """Собирает до max_rows реальных строк из table_rows + kv_rows без фабрикации данных."""
+    rows: list[tuple[str, str, str, str]] = []
+    for raw in table_rows or ():
+        if len(rows) >= max_rows:
+            break
+        norm = _normalize_hud_row(raw)
+        if norm is not None:
+            rows.append(norm)
+    for raw in kv_rows or ():
+        if len(rows) >= max_rows:
+            break
+        norm = _normalize_hud_row(raw)
+        if norm is not None:
+            rows.append(norm)
+    return rows
 
-    kv_candidates: list[tuple[int, str, str, str]] = []
-    kv_priority = ("баланс", "лот", "tg-", "поставщ", "профил", "курс", "модул")
-    for idx, raw_kv in enumerate(kv_rows):
-        lbl = _sanitize_card_text(raw_kv[0]) if len(raw_kv) > 0 else ""
-        val = _sanitize_card_text(raw_kv[1]) if len(raw_kv) > 1 else ""
-        col = _lift_banner_color(str(raw_kv[2])) if len(raw_kv) > 2 and raw_kv[2] else "#FFFFFF"
-        if not lbl and not val:
-            continue
-        prio = len(kv_priority) + idx
-        low_lbl = lbl.lower()
-        for p_idx, kw in enumerate(kv_priority):
-            if kw in low_lbl:
-                prio = p_idx
-                break
-        kv_candidates.append((prio, lbl, val, col))
 
-    tbl_candidates.sort(key=lambda item: item[0])
-    kv_candidates.sort(key=lambda item: item[0])
+def _draw_status_pill_overlay(
+    od: Any,
+    x0: int,
+    y0: int,
+    text: str,
+    font: Any,
+    color_hex: str,
+    max_w: int,
+    *,
+    pill_h: int = 42,
+) -> tuple[tuple[int, int, int, int], str, str]:
+    """Рисует обсидианово-стеклянную статус-пилюлю на RGBA overlay и возвращает (bbox, fit_text, lifted_color)."""
+    lifted = _lift_banner_color(color_hex)
+    fit_txt = _truncate_px(od, text, font, max(60, max_w - 58))
+    pw = min(max_w, _text_width(od, fit_txt, font) + 54)
+    bx0 = x0
+    bx1 = bx0 + pw
+    by0 = y0
+    by1 = y0 + pill_h
+    rad = pill_h // 2
+    br, bg_c, bb = _hex_to_rgb(lifted)
+    od.rounded_rectangle([bx0 - 4, by0 - 4, bx1 + 4, by1 + 4], radius=rad + 4, fill=(br, bg_c, bb, 28))
+    od.rounded_rectangle(
+        [bx0, by0, bx1, by1],
+        radius=rad,
+        fill=(8, 22, 17, 215),
+        outline=(br, bg_c, bb, 185),
+        width=1,
+    )
+    od.rounded_rectangle([bx0 + 1, by0 + 1, bx1 - 1, by1 - 1], radius=max(1, rad - 1), fill=(br, bg_c, bb, 24))
+    od.line([bx0 + rad, by0 + 1, bx1 - rad, by0 + 1], fill=(255, 255, 255, 36), width=1)
+    dot_cx = bx0 + 22
+    dot_cy = (by0 + by1) / 2.0
+    od.ellipse([dot_cx - 9, dot_cy - 9, dot_cx + 9, dot_cy + 9], fill=(br, bg_c, bb, 100))
+    return (bx0, by0, bx1, by1), fit_txt, lifted
 
-    selected: list[tuple[str, str, str]] = []
-    if max_items == 2 and tbl_candidates and kv_candidates:
-        # Для 2 luxury-карточек берём 1 ключевую из таблицы (Выручка / Лоты) + 1 ключевую из KV (Баланс / Лоты LIVE)
-        _, lbl1, val1, col1 = tbl_candidates[0]
-        _, lbl2, val2, col2 = kv_candidates[0]
-        selected.append((lbl1, val1, col1))
-        selected.append((lbl2, val2, col2))
-        return selected
 
-    tbl_quota = min(2 if kv_candidates else max_items, len(tbl_candidates), max_items)
-    for _, lbl, val, col in tbl_candidates[:tbl_quota]:
-        selected.append((lbl, val, col))
+def _draw_hud_rows_overlay(
+    od: Any,
+    zone_x0: int,
+    zone_x1: int,
+    start_y: int,
+    row_h: int,
+    count: int,
+) -> None:
+    """Рисует тонкие шампань-золотые разделители между строками HUD."""
+    for idx in range(count - 1):
+        sep_y = start_y + (idx + 1) * row_h
+        od.line([zone_x0, sep_y, zone_x1, sep_y], fill=(218, 190, 134, 55), width=1)
 
-    rem = max_items - len(selected)
-    if rem > 0:
-        for _, lbl, val, col in kv_candidates[:rem]:
-            selected.append((lbl, val, col))
 
-    rem = max_items - len(selected)
-    if rem > 0 and len(tbl_candidates) > tbl_quota:
-        for _, lbl, val, col in tbl_candidates[tbl_quota : tbl_quota + rem]:
-            selected.append((lbl, val, col))
+def _draw_hud_rows_text(
+    draw: Any,
+    zone_x0: int,
+    zone_x1: int,
+    start_y: int,
+    row_h: int,
+    rows: Sequence[tuple[str, str, str, str]],
+) -> None:
+    """Рисует чистые табличные HUD-строки: подпись слева (#B6CCC2), значение справа (жирный белый/акцент)."""
+    zone_w = zone_x1 - zone_x0
+    f_lbl = _get_font(22, bold=False)
+    f_val_lg = _get_font(26, bold=True)
+    f_val_md = _get_font(22, bold=True)
+    f_val_sm = _get_font(19, bold=True)
+    f_sec_lg = _get_font(20, bold=False)
+    f_sec_sm = _get_font(17, bold=False)
 
-    return selected[:max_items]
+    for idx, (lbl, primary, secondary, val_col) in enumerate(rows):
+        ry0 = start_y + idx * row_h
+        ry1 = ry0 + row_h
+
+        # Автоподбор шрифта значения, чтобы правый столбец не конфликтовал с подписью
+        max_val_budget = int(zone_w * 0.62)
+        f_val = f_val_lg
+        f_sec = f_sec_lg
+        sec_str = secondary
+
+        prim_w = _text_width(draw, primary, f_val)
+        sec_w = _text_width(draw, sec_str, f_sec) if sec_str else 0
+        if prim_w + sec_w > max_val_budget:
+            f_val = f_val_md
+            f_sec = f_sec_sm
+            prim_w = _text_width(draw, primary, f_val)
+            sec_w = _text_width(draw, sec_str, f_sec) if sec_str else 0
+        if prim_w + sec_w > max_val_budget:
+            f_val = f_val_sm
+            prim_w = _text_width(draw, primary, f_val)
+            if prim_w + sec_w > max_val_budget:
+                sec_str = ""
+                sec_w = 0
+
+        prim_fit = _truncate_px(draw, primary, f_val, max(80, max_val_budget - sec_w))
+        prim_w = _text_width(draw, prim_fit, f_val)
+        total_val_w = prim_w + sec_w
+
+        lbl_budget = max(100, zone_w - total_val_w - 22)
+        lbl_fit = _truncate_px(draw, lbl, f_lbl, lbl_budget)
+
+        # Подпись слева в приглушённом #B6CCC2
+        _draw_centered_text(draw, zone_x0, ry0, ry1, lbl_fit, f_lbl, "#B6CCC2")
+
+        # Значение справа (primary + опциональный secondary)
+        val_x = zone_x1 - total_val_w
+        _draw_centered_text(draw, val_x, ry0, ry1, prim_fit, f_val, val_col)
+        if sec_str:
+            _draw_centered_text(draw, val_x + prim_w, ry0 + 2, ry1 + 2, sec_str, f_sec, "#8FA99F")
 
 
 def _render_frosted_dashboard_card(
@@ -1211,301 +1297,156 @@ def _render_frosted_dashboard_card(
     kv_rows: Sequence[tuple[Any, ...]],
     clean_footer: str,
 ) -> bytes | None:
-    """Рендерит нативный Retina 1280x720 Emerald Silk + Gold Luxury SaaS-баннер."""
+    """Рендерит нативный Retina 1280x720 Split Blade («Скошенная шторка») Luxury Dashboard-баннер."""
+    del clean_table_title, clean_table_headers, clean_kv_title, clean_footer  # Zero clutter on Split Blade
     from PIL import Image, ImageDraw
 
     width = _BANNER_WIDTH
     height = _BANNER_HEIGHT
 
-    canvas = _load_theme_background(bg_theme, width, height)
+    f_title_xl = _get_font(44, bold=True)
+    if _is_legacy_bitmap_font(f_title_xl):
+        return None
+
+    canvas, meta = _load_split_blade_base(bg_theme, width, height, fallback_emerald=False)
     if canvas is None:
         return None
 
-    safe_theme = _THEME_SAFE_RE.sub("", str(bg_theme).strip().lower())
-    meta = _THEME_META.get(
-        safe_theme,
-        {
-            "accent": "#E2C275",
-            "accent2": "#34D399",
-            "subtitle": "",
-            "spark_seed": (0.26, 0.34, 0.32, 0.48, 0.52, 0.64, 0.60, 0.78, 0.88),
-        },
-    )
     accent_hex = str(meta.get("accent", "#E2C275"))
-    accent_rgb = _hex_to_rgb(accent_hex)
-    gold_rgb = (212, 175, 55)  # Champagne-gold hairline #D4AF37
-    resolved_sub = clean_subtitle or _sanitize_card_text(meta.get("subtitle", ""))
+    gold_rgb = (226, 194, 117)
+    blade_top_x = int(meta.get("blade_top_x", 568))
+    zone_x0 = blade_top_x + 32
+    zone_x1 = _BLADE_ZONE_X1
+    zone_w = zone_x1 - zone_x0
 
-    # Правая телеметрическая зона (515..1228px) — левый 3D-объект (0..~435px) полностью свободен!
-    zone_x0 = 515
-    zone_x1 = 1228
-    zone_w = zone_x1 - zone_x0  # 713px
+    resolved_kicker = (clean_subtitle or _sanitize_card_text(meta.get("subtitle", ""))).upper()
 
-    f_title_lg = _get_font(40, bold=True)
-    if _is_legacy_bitmap_font(f_title_lg):
-        canvas.close()
-        return None
-    f_title_sm = _get_font(34, bold=True)
-    f_sub = _get_font(18, bold=True)
-    f_badge = _get_font(20, bold=True)
-    f_hero_lg = _get_font(108, bold=True)
-    f_hero_md = _get_font(86, bold=True)
-    f_hero_sm = _get_font(66, bold=True)
-    f_hero_lbl = _get_font(32, bold=True)
-    f_hero_sub = _get_font(24, bold=False)
-    f_hero_sub_val = _get_font(24, bold=True)
-    f_alert_t = _get_font(22, bold=True)
-    f_alert_t_compact = _get_font(20, bold=True)
+    f_title_lg = _get_font(38, bold=True)
+    f_title_md = _get_font(32, bold=True)
+    f_kicker = _get_font(17, bold=True)
+    f_badge = _get_font(19, bold=True)
+    f_alert_t = _get_font(20, bold=True)
     f_alert_b = _get_font(16, bold=False)
-    f_card_lbl = _get_font(18, bold=False)
-    f_card_val_lg = _get_font(28, bold=True)
-    f_card_val_md = _get_font(24, bold=True)
-    f_card_val_sm = _get_font(20, bold=True)
-    f_footer = _get_font(16, bold=False)
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # ------------------------------------------------------------------
-    # 1. Верхняя строка: Заголовок + шампань-подзаголовок + сияющая статус-пилюля
-    # ------------------------------------------------------------------
-    badge_coords: tuple[int, int, int, int] | None = None
-    badge_w = 0
-    if clean_badge:
-        badge_w = _text_width(od, clean_badge, f_badge) + 52
-        bx1 = zone_x1
-        bx0 = bx1 - badge_w
-        by0 = 44
-        by1 = 88
-        badge_coords = (bx0, by0, bx1, by1)
-        br, bg_c, bb = _hex_to_rgb(_lift_banner_color(badge_color))
-        # Обсидианово-стеклянная статус-пилюля с деликатным ореолом и 1px контуром
-        od.rounded_rectangle([bx0 - 4, by0 - 4, bx1 + 4, by1 + 4], radius=25, fill=(br, bg_c, bb, 30))
-        od.rounded_rectangle(
-            [bx0, by0, bx1, by1],
-            radius=22,
-            fill=(10, 22, 18, 210),
-            outline=(br, bg_c, bb, 190),
-            width=1,
-        )
-        od.rounded_rectangle([bx0 + 1, by0 + 1, bx1 - 1, by1 - 1], radius=21, fill=(br, bg_c, bb, 24))
-        od.line([bx0 + 20, by0 + 1, bx1 - 20, by0 + 1], fill=(255, 255, 255, 38), width=1)
-        dot_cx = bx0 + 22
-        dot_cy = (by0 + by1) / 2.0
-        od.ellipse([dot_cx - 9, dot_cy - 9, dot_cx + 9, dot_cy + 9], fill=(br, bg_c, bb, 105))
+    # Автоподбор шрифта заголовка в пределах zone_w
+    f_title = f_title_xl
+    if _text_width(od, clean_title, f_title) > zone_w:
+        f_title = f_title_lg
+    if _text_width(od, clean_title, f_title) > zone_w:
+        f_title = f_title_md
+    title_fit = _truncate_px(od, clean_title, f_title, zone_w)
+    _, title_t, _, title_h = _text_metrics(od, title_fit, f_title)
 
-    max_title_w = zone_w - (badge_w + 22 if badge_w else 0)
-    f_title = f_title_lg if _text_width(od, clean_title, f_title_lg) <= max_title_w else f_title_sm
-
-    # Тонкий шампань-золотой разделитель (#D4AF37) под шапкой
-    header_sep_y = 132
-    od.line(
-        [zone_x0, header_sep_y, zone_x1, header_sep_y],
-        fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 70),
-        width=1,
-    )
-    od.line(
-        [zone_x0, header_sep_y, zone_x0 + 96, header_sep_y],
-        fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 215),
-        width=2,
-    )
-
-    # ------------------------------------------------------------------
-    # 2. Извлечение главной KPI-метрики и 2 ключевых карточек
-    # ------------------------------------------------------------------
-    hero_num = ""
-    hero_label = ""
-    hero_sub_lbl = ""
-    hero_sub_val = ""
-    hero_color = "#FFFFFF"
-    activity_boost = 0.0
-
-    if table_rows:
-        row0 = table_rows[0]
-        r0_lbl = _sanitize_card_text(row0[0]) if len(row0) > 0 else ""
-        r0_c1 = _sanitize_card_text(row0[1]) if len(row0) > 1 else ""
-        r0_c2 = _sanitize_card_text(row0[2]) if len(row0) > 2 else ""
-        if len(row0) > 3 and row0[3]:
-            hero_color = _lift_banner_color(str(row0[3]))
-        hero_num = r0_c1 or r0_c2 or "0"
-        h0 = clean_table_headers[0] if len(clean_table_headers) >= 1 else ""
-        h1 = clean_table_headers[1] if len(clean_table_headers) >= 2 else ""
-        hero_label = _format_hero_label(r0_lbl, h0)
-        if r0_c1 and r0_c2:
-            hero_sub_lbl = f"{h1}:" if h1 else "7 дней:"
-            hero_sub_val = r0_c2
-        n_today = _extract_first_number(r0_c1)
-        n_week = _extract_first_number(r0_c2)
-        if n_today > 0 or n_week > 0:
-            activity_boost = min(0.16, 0.05 + 0.03 * math.log1p(n_today + n_week * 0.25))
-    elif kv_rows:
-        kv0 = kv_rows[0]
-        hero_label = _sanitize_card_text(kv0[0]) if len(kv0) > 0 else (clean_kv_title or "Статус")
-        hero_num = _sanitize_card_text(kv0[1]) if len(kv0) > 1 else "—"
-        if len(kv0) > 2 and kv0[2]:
-            hero_color = _lift_banner_color(str(kv0[2]))
-    else:
-        hero_num = clean_badge or "OK"
-        hero_label = clean_table_title or clean_kv_title or "Система активна"
-
-    # ------------------------------------------------------------------
-    # 3. Опциональная компактная плашка предупреждения (56px, zero clipping)
-    # ------------------------------------------------------------------
+    # Сбор реальных HUD-строк (до 4, без фабрикации)
+    hud_rows = _collect_hud_rows(table_rows, kv_rows, max_rows=4)
     alert_text_single = " ".join(ln.strip() for ln in alert_lines if ln.strip())
     has_alert = bool(clean_alert_title or alert_text_single)
+
+    # Расчёт вертикального ритма
+    cur_y = 64
+    kicker_y = cur_y
+    if resolved_kicker:
+        cur_y += 30
+
+    title_y = int(round(cur_y - title_t))
+    cur_y += max(44, title_h) + 18
+
+    badge_info: tuple[tuple[int, int, int, int], str, str] | None = None
+    if clean_badge:
+        badge_info = _draw_status_pill_overlay(
+            od,
+            zone_x0,
+            cur_y,
+            clean_badge,
+            f_badge,
+            badge_color,
+            zone_w,
+            pill_h=42,
+        )
+        cur_y += 42 + 24
+    else:
+        cur_y += 8
+
+    # Тонкий золотой hairline разделитель под шапкой
+    divider_y = cur_y
+    od.line([zone_x0, divider_y, zone_x1, divider_y], fill=(218, 190, 134, 65), width=1)
+    od.line([zone_x0, divider_y, zone_x0 + 84, divider_y], fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 225), width=2)
+    cur_y = divider_y + 20
+
+    # Опциональная компактная плашка предупреждения (ТОЛЬКО если alert_title или alert_body заданы)
     alert_box: list[int] | None = None
     if has_alert:
-        alert_y0 = 286
         alert_h = 56
-        alert_box = [zone_x0, alert_y0, zone_x1, alert_y0 + alert_h]
+        alert_box = [zone_x0, cur_y, zone_x1, cur_y + alert_h]
         ar, ag, ab = _hex_to_rgb(_lift_banner_color(alert_color))
         od.rounded_rectangle(
             alert_box,
             radius=14,
-            fill=(10, 20, 16, 200),
+            fill=(10, 22, 18, 210),
             outline=(ar, ag, ab, 175),
             width=1,
         )
         od.rounded_rectangle(
             [alert_box[0] + 1, alert_box[1] + 1, alert_box[2] - 1, alert_box[3] - 1],
             radius=13,
-            fill=(ar, ag, ab, 40),
+            fill=(ar, ag, ab, 34),
         )
         od.rounded_rectangle(
             [alert_box[0] + 6, alert_box[1] + 10, alert_box[0] + 11, alert_box[3] - 10],
             radius=3,
-            fill=(ar, ag, ab, 245),
+            fill=(ar, ag, ab, 240),
         )
+        cur_y += alert_h + 18
 
-    # ------------------------------------------------------------------
-    # 4. 2 стеклянные luxury-карточки метрик рядом (side-by-side)
-    # ------------------------------------------------------------------
-    summary_items = _select_summary_items(table_rows, kv_rows, max_items=2)
-    cards_y0 = (alert_box[3] + 22) if alert_box is not None else 306
-    cards_h = 122 if has_alert else 138
-    card_boxes: list[tuple[int, int, int, int, str, str, str]] = []
-    if summary_items:
-        n_cards = len(summary_items)
-        gap = 20
-        card_w = (zone_w - gap * (n_cards - 1)) // n_cards
-        for idx, (s_lbl, s_val, s_col) in enumerate(summary_items):
-            cx0 = zone_x0 + idx * (card_w + gap)
-            cx1 = zone_x1 if idx == n_cards - 1 else (cx0 + card_w)
-            cy0 = cards_y0
-            cy1 = cards_y0 + cards_h
-            card_boxes.append((cx0, cy0, cx1, cy1, s_lbl, s_val, s_col))
+    # Разделители между табличными HUD-строками
+    avail_h = max(60, (height - 56) - cur_y)
+    row_h = min(84, max(58, avail_h // max(1, len(hud_rows)))) if hud_rows else 0
+    rows_start_y = cur_y
+    if hud_rows:
+        _draw_hud_rows_overlay(od, zone_x0, zone_x1, rows_start_y, row_h, len(hud_rows))
 
-            # Обсидиановое стекло rgba(10, 22, 18, 175) + тонкий 1px кант шампань-золота (#D4AF37)
-            od.rounded_rectangle(
-                [cx0, cy0, cx1, cy1],
-                radius=18,
-                fill=(10, 22, 18, 175),
-                outline=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 70),
-                width=1,
-            )
-            # Деликатный 1px верхний блик-кант шампань-золота
-            od.line(
-                [cx0 + 18, cy0 + 1, cx1 - 18, cy0 + 1],
-                fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 115),
-                width=1,
-            )
-
-    # ------------------------------------------------------------------
-    # 5. Нижний правый 2x anti-aliased сияющий спарклайн
-    # ------------------------------------------------------------------
-    spark_y0 = (cards_y0 + cards_h + 26) if card_boxes else (370 if has_alert else 330)
-    spark_y1 = 636
-    if spark_y1 - spark_y0 >= 32:
-        _draw_sparkline(
-            overlay,
-            zone_x0,
-            spark_y0,
-            zone_x1,
-            spark_y1,
-            seed_vals=meta.get("spark_seed", ()),
-            activity_boost=activity_boost,
-            accent_rgb=accent_rgb,
-        )
-
-    # Композитим полупрозрачный векторный слой поверх фона
+    # Композитинг overlay поверх Split Blade базы
     canvas_prev = canvas
     canvas = Image.alpha_composite(canvas_prev, overlay)
     canvas_prev.close()
     overlay.close()
     draw = ImageDraw.Draw(canvas)
 
-    # ------------------------------------------------------------------
-    # Текстовый слой (чёткий Montserrat белый и шампань-золото с мягкими тенями)
-    # ------------------------------------------------------------------
-    # Заголовок и подзаголовок
-    title_fit = _truncate_px(draw, clean_title, f_title, max(180, max_title_w))
-    title_y = 38 if f_title is f_title_lg else 42
-    draw.text((zone_x0, title_y + 2), title_fit, font=f_title, fill=(2, 12, 8, 195))
+    # Текстовый слой
+    if resolved_kicker:
+        kicker_fit = _truncate_px(draw, resolved_kicker, f_kicker, zone_w)
+        draw.text((zone_x0, kicker_y + 1), kicker_fit, font=f_kicker, fill=(2, 12, 8, 160))
+        draw.text((zone_x0, kicker_y), kicker_fit, font=f_kicker, fill=accent_hex)
+
+    draw.text((zone_x0, title_y + 3), title_fit, font=f_title, fill=(2, 12, 8, 185))
     draw.text((zone_x0, title_y), title_fit, font=f_title, fill="#FFFFFF")
 
-    if resolved_sub:
-        sub_fit = _truncate_px(draw, resolved_sub.upper(), f_sub, max(180, max_title_w))
-        draw.text((zone_x0, 92), sub_fit, font=f_sub, fill="#E2C275")
-
-    # Статус-пилюля (точка + точно отцентрированный текст)
-    if badge_coords is not None:
-        bx0, by0, bx1, by1 = badge_coords
-        lifted_badge = _lift_banner_color(badge_color)
+    if badge_info is not None:
+        (bx0, by0, bx1, by1), badge_fit, lifted_badge = badge_info
         draw_status_dot(draw, bx0 + 22, (by0 + by1) / 2.0, 5.5, fill=lifted_badge)
         badge_txt_col = _blend_hex(lifted_badge, "#FFFFFF", 0.74)
-        _draw_centered_text(draw, bx0 + 38, by0, by1, clean_badge, f_badge, badge_txt_col)
+        _draw_centered_text(draw, bx0 + 38, by0, by1, badge_fit, f_badge, badge_txt_col)
 
-    # Главный Hero KPI (огромное число 108px + подпись 32px + 7 дней 24px)
-    f_hero = f_hero_lg
-    num_l, num_t, num_w, num_h = _text_metrics(draw, hero_num, f_hero)
-    if num_w > 280:
-        f_hero = f_hero_md
-        num_l, num_t, num_w, num_h = _text_metrics(draw, hero_num, f_hero)
-    if num_w > 320:
-        f_hero = f_hero_sm
-        num_l, num_t, num_w, num_h = _text_metrics(draw, hero_num, f_hero)
-
-    hero_band_y0 = 152
-    hero_band_y1 = 266
-    hero_draw_x = zone_x0 - num_l
-    hero_draw_y = hero_band_y0 + ((hero_band_y1 - hero_band_y0) - num_h) / 2.0 - num_t
-    draw.text((hero_draw_x, hero_draw_y + 4), hero_num, font=f_hero, fill=(2, 12, 8, 200))
-    draw.text((hero_draw_x, hero_draw_y), hero_num, font=f_hero, fill=hero_color)
-
-    meta_x = zone_x0 + num_w + 30
-    meta_max_w = max(160, zone_x1 - meta_x)
-    hero_lbl_fit = _truncate_px(draw, hero_label, f_hero_lbl, meta_max_w)
-    meta_y = 170 if hero_sub_val else 190
-    draw.text((meta_x, meta_y + 2), hero_lbl_fit, font=f_hero_lbl, fill=(2, 12, 8, 165))
-    draw.text((meta_x, meta_y), hero_lbl_fit, font=f_hero_lbl, fill="#F3FAF7")
-
-    if hero_sub_val:
-        sub_prefix = f"{hero_sub_lbl} " if hero_sub_lbl else ""
-        pref_w = _text_width(draw, sub_prefix, f_hero_sub)
-        val_fit = _truncate_px(draw, hero_sub_val, f_hero_sub_val, max(80, meta_max_w - pref_w))
-        sub_y = 216
-        if sub_prefix:
-            draw.text((meta_x, sub_y), sub_prefix, font=f_hero_sub, fill="#9DC2B3")
-        draw.text((meta_x + pref_w, sub_y), val_fit, font=f_hero_sub_val, fill=accent_hex)
-
-    # Компактная плашка предупреждения (zero clipping)
     if alert_box is not None:
         lifted_alert = _lift_banner_color(alert_color)
         icon_cy = (alert_box[1] + alert_box[3]) / 2.0
         draw_warning_icon(
             draw,
-            alert_box[0] + 32,
+            alert_box[0] + 30,
             icon_cy,
-            11.0,
+            10.5,
             fill=lifted_alert,
             inner_fill="#091511",
         )
-        tx = alert_box[0] + 54
-        t_max_w = max(160, alert_box[2] - tx - 16)
+        tx = alert_box[0] + 52
+        t_max_w = max(140, alert_box[2] - tx - 14)
         if clean_alert_title and alert_text_single:
-            t_fit = _truncate_px(draw, clean_alert_title, f_alert_t_compact, t_max_w)
+            t_fit = _truncate_px(draw, clean_alert_title, f_alert_t, t_max_w)
             b_fit = _truncate_px(draw, alert_text_single, f_alert_b, t_max_w)
-            draw.text((tx, alert_box[1] + 6), t_fit, font=f_alert_t_compact, fill=lifted_alert)
+            draw.text((tx, alert_box[1] + 6), t_fit, font=f_alert_t, fill=lifted_alert)
             draw.text((tx, alert_box[1] + 31), b_fit, font=f_alert_b, fill="#D8EAE2")
         elif clean_alert_title:
             t_fit = _truncate_px(draw, clean_alert_title, f_alert_t, t_max_w)
@@ -1514,50 +1455,30 @@ def _render_frosted_dashboard_card(
             b_fit = _truncate_px(draw, alert_text_single, f_alert_b, t_max_w)
             _draw_centered_text(draw, tx, alert_box[1], alert_box[3], b_fit, f_alert_b, "#D8EAE2")
 
-    # Текст внутри 2 стеклянных карточек метрик
-    for cx0, cy0, cx1, cy1, s_lbl, s_val, s_col in card_boxes:
-        pad_x = 24
-        inner_w = max(100, (cx1 - cx0) - pad_x * 2)
-        lbl_fit = _truncate_px(draw, s_lbl, f_card_lbl, inner_w)
-        lbl_y = cy0 + (20 if has_alert else 24)
-        draw.text((cx0 + pad_x, lbl_y), lbl_fit, font=f_card_lbl, fill="#9DC2B3")
-
-        # Автоподбор размера шрифта значения (28 -> 24 -> 20px), чтобы не обрезать суммы и статусы
-        f_val = f_card_val_lg
-        if _text_width(draw, s_val, f_val) > inner_w:
-            f_val = f_card_val_md
-        if _text_width(draw, s_val, f_val) > inner_w:
-            f_val = f_card_val_sm
-        val_fit = _truncate_px(draw, s_val, f_val, inner_w)
-        val_area_y0 = lbl_y + 28
-        val_area_y1 = cy1 - 14
-        _draw_centered_text(draw, cx0 + pad_x, val_area_y0, val_area_y1, val_fit, f_val, s_col)
-
-    # Тонкий футер в самом низу справа
-    if clean_footer:
-        foot_fit = _truncate_px(draw, clean_footer, f_footer, zone_w)
-        foot_w = _text_width(draw, foot_fit, f_footer)
-        draw.text((zone_x1 - foot_w, height - 48), foot_fit, font=f_footer, fill="#85AB9C")
+    if hud_rows:
+        _draw_hud_rows_text(draw, zone_x0, zone_x1, rows_start_y, row_h, hud_rows)
 
     out_rgb = canvas.convert("RGB")
     canvas.close()
     buf = io.BytesIO()
-    out_rgb.save(buf, format="PNG", compress_level=2)
+    out_rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
     out_rgb.close()
     return buf.getvalue()
 
 
 def render_section_banner(
     *,
-    brand: str,
-    title: str,
+    brand: str = "STARVELL CARDINAL",
+    title: str = "Starvell",
     badge_text: str = "",
     subtitle: str = "",
     badge_tone: str = "accent",
     bg_theme: str = "cardinal",
     footer_text: str = "",
+    rows: Sequence[tuple[Any, ...]] = (),
 ) -> bytes | None:
-    """Рендерит нативный Retina 1280x720 luxury-баннер подменю (Лоты, Чаты, Заказы, Настройки, Каталог)."""
+    """Рендерит нативный Retina 1280x720 Split Blade luxury-баннер подменю с опциональными HUD-строками."""
+    rows_key = tuple(tuple(str(c) for c in r) for r in (rows or ()))
     cache_key = (
         str(bg_theme or ""),
         str(brand or ""),
@@ -1566,6 +1487,7 @@ def render_section_banner(
         str(subtitle or ""),
         str(badge_tone or ""),
         str(footer_text or ""),
+        rows_key,
     )
     with _CACHE_LOCK:
         cached_png = _SECTION_BANNER_CACHE.get(cache_key)
@@ -1578,162 +1500,227 @@ def render_section_banner(
     except Exception:
         return None
 
-    f_brand = _get_font(22, bold=True)
-    if _is_legacy_bitmap_font(f_brand):
+    f_brand_sm = _get_font(18, bold=True)
+    if _is_legacy_bitmap_font(f_brand_sm):
         return None
 
     width = _BANNER_WIDTH
     height = _BANNER_HEIGHT
 
-    canvas = _load_theme_background(bg_theme, width, height)
+    canvas, meta = _load_split_blade_base(bg_theme, width, height, fallback_emerald=True)
     if canvas is None:
-        canvas = _create_fallback_emerald_canvas(width, height)
+        return None
 
-    safe_theme = _THEME_SAFE_RE.sub("", str(bg_theme).strip().lower())
-    meta = _THEME_META.get(safe_theme, _THEME_META["cardinal"])
     accent_hex = str(meta.get("accent", "#E2C275"))
-    gold_rgb = (212, 175, 55)  # Champagne-gold hairline #D4AF37
+    gold_rgb = (226, 194, 117)
+    blade_top_x = int(meta.get("blade_top_x", 568))
+    zone_x0 = blade_top_x + 32
+    zone_x1 = _BLADE_ZONE_X1
+    zone_w = zone_x1 - zone_x0
 
     clean_brand = _sanitize_card_text(brand).upper()
     clean_title = _sanitize_card_text(title) or "Starvell"
     clean_sub = _sanitize_card_text(subtitle)
     clean_badge = _sanitize_card_text(badge_text)
-    clean_footer = _sanitize_card_text(footer_text)
+    badge_color = _resolve_badge_tone_color(badge_tone, accent_hex=accent_hex)
 
-    # Правая зона (535..1228px) — левый 3D hero-объект (0..~435px) полностью свободен!
-    zone_x0 = 535
-    zone_x1 = 1228
-    zone_w = zone_x1 - zone_x0  # 693px
-
-    f_title_xl = _get_font(84, bold=True)
-    f_title_lg = _get_font(70, bold=True)
-    f_title_md = _get_font(56, bold=True)
-    f_sub = _get_font(24, bold=False)
-    f_badge = _get_font(26, bold=True)
-    f_footer = _get_font(16, bold=False)
+    hud_rows = _collect_hud_rows(rows or (), (), max_rows=4)
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # Подбор размера огромного заголовка
-    f_title = f_title_xl
-    if _text_width(od, clean_title, f_title) > zone_w:
-        f_title = f_title_lg
-    if _text_width(od, clean_title, f_title) > zone_w:
-        f_title = f_title_md
-    title_fit = _truncate_px(od, clean_title, f_title, zone_w)
+    if hud_rows:
+        # Режим с реальными HUD-строками (1-4 строки под золотым hairline)
+        f_title_a = _get_font(54, bold=True)
+        f_title_b = _get_font(44, bold=True)
+        f_title_c = _get_font(36, bold=True)
+        f_sub = _get_font(20, bold=False)
+        f_badge = _get_font(20, bold=True)
 
-    # Подготовка подзаголовка (до 2 строк)
-    sub_lines = _wrap_text_px(od, clean_sub, f_sub, zone_w, max_lines=2) if clean_sub else []
+        f_title = f_title_a
+        if _text_width(od, clean_title, f_title) > zone_w:
+            f_title = f_title_b
+        if _text_width(od, clean_title, f_title) > zone_w:
+            f_title = f_title_c
+        title_fit = _truncate_px(od, clean_title, f_title, zone_w)
+        _, title_t, _, title_h = _text_metrics(od, title_fit, f_title)
 
-    # Расчёт вертикального блока для идеального центрирования по центру баннера
-    bar_h = 4
-    brand_h = 30 if clean_brand else 0
-    _, title_t, _, title_vis_h = _text_metrics(od, title_fit, f_title)
-    sub_h = (len(sub_lines) * 34) if sub_lines else 0
-    badge_h = 60 if clean_badge else 0
-
-    gap_bar_brand = 16 if clean_brand else 0
-    gap_brand_title = 20 if clean_brand else 0
-    gap_title_sub = 22 if sub_lines else 0
-    gap_to_badge = 32 if clean_badge else 0
-
-    total_block_h = (
-        bar_h
-        + gap_bar_brand
-        + brand_h
-        + gap_brand_title
-        + title_vis_h
-        + gap_title_sub
-        + sub_h
-        + gap_to_badge
-        + badge_h
-    )
-    center_y = 352.0
-    cur_y = max(68.0, center_y - total_block_h / 2.0)
-
-    # 1. Деликатная шампань-золотая (#D4AF37) акцент-полоска сверху
-    bar_y = int(round(cur_y))
-    od.rounded_rectangle(
-        [zone_x0, bar_y, zone_x0 + 72, bar_y + 3],
-        radius=2,
-        fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 230),
-    )
-    cur_y += bar_h + gap_bar_brand
-
-    brand_y = int(round(cur_y))
-    if clean_brand:
-        cur_y += brand_h + gap_brand_title
-
-    title_y = int(round(cur_y - title_t))
-    cur_y += title_vis_h + gap_title_sub
-
-    sub_y0 = int(round(cur_y))
-    if sub_lines:
-        cur_y += sub_h + gap_to_badge
-    elif clean_badge:
-        cur_y += gap_to_badge
-
-    # 2. Обсидианово-стеклянная пилюля-бейдж с деликатным 1px кантом и мягким свечением
-    badge_coords: tuple[int, int, int, int] | None = None
-    badge_color = _resolve_badge_tone_color(badge_tone, accent_hex=accent_hex)
-    badge_fit = ""
-    if clean_badge:
-        badge_fit = _truncate_px(od, clean_badge, f_badge, zone_w - 72)
-        bw = min(zone_w, _text_width(od, badge_fit, f_badge) + 72)
-        bx0 = zone_x0
-        bx1 = bx0 + bw
-        by0 = int(round(cur_y))
-        by1 = by0 + badge_h
-        badge_coords = (bx0, by0, bx1, by1)
-        br, bg_c, bb = _hex_to_rgb(badge_color)
-        od.rounded_rectangle([bx0 - 5, by0 - 5, bx1 + 5, by1 + 5], radius=33, fill=(br, bg_c, bb, 30))
+        cur_y = 66
+        bar_y = cur_y
         od.rounded_rectangle(
-            [bx0, by0, bx1, by1],
-            radius=30,
-            fill=(10, 22, 18, 195),
-            outline=(br, bg_c, bb, 185),
-            width=1,
+            [zone_x0, bar_y, zone_x0 + 64, bar_y + 3],
+            radius=2,
+            fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 230),
         )
-        od.rounded_rectangle([bx0 + 1, by0 + 1, bx1 - 1, by1 - 1], radius=29, fill=(br, bg_c, bb, 22))
-        od.line([bx0 + 26, by0 + 1, bx1 - 26, by0 + 1], fill=(255, 255, 255, 38), width=1)
-        dot_cx = bx0 + 28
-        dot_cy = (by0 + by1) / 2.0
-        od.ellipse([dot_cx - 11, dot_cy - 11, dot_cx + 11, dot_cy + 11], fill=(br, bg_c, bb, 105))
+        cur_y += 16
 
-    canvas_prev = canvas
-    canvas = Image.alpha_composite(canvas_prev, overlay)
-    canvas_prev.close()
-    overlay.close()
-    draw = ImageDraw.Draw(canvas)
+        brand_y = cur_y
+        if clean_brand:
+            cur_y += 28
 
-    # Текстовый слой
-    if clean_brand:
-        brand_fit = _truncate_px(draw, clean_brand, f_brand, zone_w)
-        draw.text((zone_x0, brand_y + 2), brand_fit, font=f_brand, fill=(2, 12, 8, 160))
-        draw.text((zone_x0, brand_y), brand_fit, font=f_brand, fill=accent_hex)
+        title_y = int(round(cur_y - title_t))
+        cur_y += max(44, title_h) + 16
 
-    draw.text((zone_x0, title_y + 4), title_fit, font=f_title, fill=(2, 12, 8, 200))
-    draw.text((zone_x0, title_y), title_fit, font=f_title, fill="#FFFFFF")
+        sub_lines = _wrap_text_px(od, clean_sub, f_sub, zone_w, max_lines=1) if clean_sub else []
+        sub_y0 = cur_y
+        if sub_lines:
+            cur_y += 30
 
-    for idx, sln in enumerate(sub_lines):
-        draw.text((zone_x0, sub_y0 + idx * 34), sln, font=f_sub, fill="#B8D4C9")
+        badge_info: tuple[tuple[int, int, int, int], str, str] | None = None
+        if clean_badge:
+            badge_info = _draw_status_pill_overlay(
+                od,
+                zone_x0,
+                cur_y,
+                clean_badge,
+                f_badge,
+                badge_color,
+                zone_w,
+                pill_h=44,
+            )
+            cur_y += 44 + 24
+        else:
+            cur_y += 10
 
-    if badge_coords is not None:
-        bx0, by0, bx1, by1 = badge_coords
-        draw_status_dot(draw, bx0 + 28, (by0 + by1) / 2.0, 6.5, fill=badge_color)
-        badge_txt_col = _blend_hex(badge_color, "#FFFFFF", 0.72)
-        _draw_centered_text(draw, bx0 + 48, by0, by1, badge_fit, f_badge, badge_txt_col)
+        divider_y = cur_y
+        od.line([zone_x0, divider_y, zone_x1, divider_y], fill=(218, 190, 134, 65), width=1)
+        od.line([zone_x0, divider_y, zone_x0 + 84, divider_y], fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 225), width=2)
+        rows_start_y = divider_y + 18
 
-    if clean_footer:
-        foot_fit = _truncate_px(draw, clean_footer, f_footer, zone_w)
-        foot_w = _text_width(draw, foot_fit, f_footer)
-        draw.text((zone_x1 - foot_w, height - 48), foot_fit, font=f_footer, fill="#85AB9C")
+        avail_h = max(60, (height - 56) - rows_start_y)
+        row_h = min(84, max(58, avail_h // max(1, len(hud_rows))))
+        _draw_hud_rows_overlay(od, zone_x0, zone_x1, rows_start_y, row_h, len(hud_rows))
+
+        canvas_prev = canvas
+        canvas = Image.alpha_composite(canvas_prev, overlay)
+        canvas_prev.close()
+        overlay.close()
+        draw = ImageDraw.Draw(canvas)
+
+        if clean_brand:
+            brand_fit = _truncate_px(draw, clean_brand, f_brand_sm, zone_w)
+            draw.text((zone_x0, brand_y + 1), brand_fit, font=f_brand_sm, fill=(2, 12, 8, 160))
+            draw.text((zone_x0, brand_y), brand_fit, font=f_brand_sm, fill=accent_hex)
+
+        draw.text((zone_x0, title_y + 3), title_fit, font=f_title, fill=(2, 12, 8, 190))
+        draw.text((zone_x0, title_y), title_fit, font=f_title, fill="#FFFFFF")
+
+        if sub_lines:
+            draw.text((zone_x0, sub_y0), sub_lines[0], font=f_sub, fill="#B6CCC2")
+
+        if badge_info is not None:
+            (bx0, by0, bx1, by1), badge_fit, lifted_badge = badge_info
+            draw_status_dot(draw, bx0 + 22, (by0 + by1) / 2.0, 5.5, fill=lifted_badge)
+            badge_txt_col = _blend_hex(lifted_badge, "#FFFFFF", 0.74)
+            _draw_centered_text(draw, bx0 + 38, by0, by1, badge_fit, f_badge, badge_txt_col)
+
+        _draw_hud_rows_text(draw, zone_x0, zone_x1, rows_start_y, row_h, hud_rows)
+    else:
+        # Чистый вертикально отцентрированный luxury-заголовок без пустых блоков
+        f_brand = _get_font(20, bold=True)
+        f_title_xl = _get_font(76, bold=True)
+        f_title_lg = _get_font(64, bold=True)
+        f_title_md = _get_font(52, bold=True)
+        f_title_sm = _get_font(42, bold=True)
+        f_sub = _get_font(22, bold=False)
+        f_badge = _get_font(24, bold=True)
+
+        f_title = f_title_xl
+        if _text_width(od, clean_title, f_title) > zone_w:
+            f_title = f_title_lg
+        if _text_width(od, clean_title, f_title) > zone_w:
+            f_title = f_title_md
+        if _text_width(od, clean_title, f_title) > zone_w:
+            f_title = f_title_sm
+        title_fit = _truncate_px(od, clean_title, f_title, zone_w)
+        _, title_t, _, title_vis_h = _text_metrics(od, title_fit, f_title)
+
+        sub_lines = _wrap_text_px(od, clean_sub, f_sub, zone_w, max_lines=2) if clean_sub else []
+
+        bar_h = 3
+        brand_h = 28 if clean_brand else 0
+        sub_h = (len(sub_lines) * 32) if sub_lines else 0
+        badge_h = 54 if clean_badge else 0
+
+        gap_bar_brand = 16 if clean_brand else 0
+        gap_brand_title = 18 if clean_brand else 0
+        gap_title_sub = 20 if sub_lines else 0
+        gap_to_badge = 30 if clean_badge else 0
+
+        total_block_h = (
+            bar_h
+            + gap_bar_brand
+            + brand_h
+            + gap_brand_title
+            + title_vis_h
+            + gap_title_sub
+            + sub_h
+            + gap_to_badge
+            + badge_h
+        )
+        cur_y = max(72.0, (height / 2.0) - total_block_h / 2.0)
+
+        bar_y = int(round(cur_y))
+        od.rounded_rectangle(
+            [zone_x0, bar_y, zone_x0 + 72, bar_y + 3],
+            radius=2,
+            fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 230),
+        )
+        cur_y += bar_h + gap_bar_brand
+
+        brand_y = int(round(cur_y))
+        if clean_brand:
+            cur_y += brand_h + gap_brand_title
+
+        title_y = int(round(cur_y - title_t))
+        cur_y += title_vis_h + gap_title_sub
+
+        sub_y0 = int(round(cur_y))
+        if sub_lines:
+            cur_y += sub_h + gap_to_badge
+        elif clean_badge:
+            cur_y += gap_to_badge
+
+        badge_info_empty: tuple[tuple[int, int, int, int], str, str] | None = None
+        if clean_badge:
+            badge_info_empty = _draw_status_pill_overlay(
+                od,
+                zone_x0,
+                int(round(cur_y)),
+                clean_badge,
+                f_badge,
+                badge_color,
+                zone_w,
+                pill_h=badge_h,
+            )
+
+        canvas_prev = canvas
+        canvas = Image.alpha_composite(canvas_prev, overlay)
+        canvas_prev.close()
+        overlay.close()
+        draw = ImageDraw.Draw(canvas)
+
+        if clean_brand:
+            brand_fit = _truncate_px(draw, clean_brand, f_brand, zone_w)
+            draw.text((zone_x0, brand_y + 2), brand_fit, font=f_brand, fill=(2, 12, 8, 160))
+            draw.text((zone_x0, brand_y), brand_fit, font=f_brand, fill=accent_hex)
+
+        draw.text((zone_x0, title_y + 4), title_fit, font=f_title, fill=(2, 12, 8, 200))
+        draw.text((zone_x0, title_y), title_fit, font=f_title, fill="#FFFFFF")
+
+        for idx, sln in enumerate(sub_lines):
+            draw.text((zone_x0, sub_y0 + idx * 32), sln, font=f_sub, fill="#B6CCC2")
+
+        if badge_info_empty is not None:
+            (bx0, by0, bx1, by1), badge_fit, lifted_badge = badge_info_empty
+            draw_status_dot(draw, bx0 + 22, (by0 + by1) / 2.0, 6.0, fill=lifted_badge)
+            badge_txt_col = _blend_hex(lifted_badge, "#FFFFFF", 0.72)
+            _draw_centered_text(draw, bx0 + 40, by0, by1, badge_fit, f_badge, badge_txt_col)
 
     out_rgb = canvas.convert("RGB")
     canvas.close()
     buf = io.BytesIO()
-    out_rgb.save(buf, format="PNG", compress_level=2)
+    out_rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
     out_rgb.close()
     png_bytes = buf.getvalue()
     with _CACHE_LOCK:
@@ -1742,7 +1729,6 @@ def render_section_banner(
         while len(_SECTION_BANNER_CACHE) > _SECTION_BANNER_CACHE_MAX:
             _SECTION_BANNER_CACHE.popitem(last=False)
     return png_bytes
-
 
 def render_dashboard_card(
     *,
@@ -2010,8 +1996,12 @@ def render_dashboard_card(
         foot_fit = _truncate_px(draw, clean_footer, f_footer, content_w)
         draw.text((content_x0 + 2, cy), foot_fit, font=f_footer, fill=_TEXT_MUTED)
 
+    if img.mode != "RGB":
+        out_img = img.convert("RGB")
+        img.close()
+        img = out_img
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=1)
+    img.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
     img.close()
     return buf.getvalue()
 
@@ -2271,7 +2261,7 @@ def _send_text_with_style_fallback(
 def _call_send_photo(
     send_photo_fn: Any,
     chat_id: int,
-    photo: io.BytesIO,
+    photo: io.BytesIO | str,
     caption_html: str,
     reply_markup: Any,
     *,
@@ -2288,7 +2278,8 @@ def _call_send_photo(
                 disable_notification=True,
             )
         except TypeError:
-            photo.seek(0)
+            if hasattr(photo, "seek"):
+                photo.seek(0)
     return send_photo_fn(
         chat_id,
         photo,
@@ -2518,8 +2509,14 @@ def send_or_edit_card(
 
     def _photo_bio() -> io.BytesIO:
         bio = io.BytesIO(png_bytes)
-        bio.name = "dashboard.png"
+        bio.name = "dashboard.png" if png_bytes.startswith(b"\x89PNG\r\n\x1a\n") else "dashboard.jpg"
         return bio
+
+    fid_key = _tg_file_id_key(bot, png_bytes)
+    cached_fid = _tg_file_id_get(fid_key)
+
+    def _photo_media() -> io.BytesIO | str:
+        return cached_fid if cached_fid else _photo_bio()
 
     # photo -> photo (или когда msg не передан и сообщение не известно как text): редактируем медиа на месте
     known_kind = _get_msg_kind(chat_id, target_mid) if (msg is None and target_mid is not None) else None
@@ -2538,13 +2535,15 @@ def send_or_edit_card(
         media_cls = getattr(tb_types, "InputMediaPhoto", None)
         if media_cls is not None:
             try:
-                media = media_cls(media=_photo_bio(), caption=safe_caption, parse_mode="HTML")
+                media = media_cls(media=_photo_media(), caption=safe_caption, parse_mode="HTML")
                 res = edit_media_fn(
                     media=media,
                     chat_id=chat_id,
                     message_id=target_mid,
                     reply_markup=reply_markup,
                 )
+                if fid_key is not None:
+                    _tg_file_id_set(fid_key, _extract_tg_file_id(res))
                 _remember_msg_kind(chat_id, target_mid, "photo")
                 _answer_cb(bot, call_id)
                 return res
@@ -2554,15 +2553,40 @@ def send_or_edit_card(
                     _remember_msg_kind(chat_id, target_mid, "photo")
                     _answer_cb(bot, call_id, "Актуально")
                     return None
-                if reply_markup is not None and _is_style_rejection(err_low):
+                if cached_fid and _is_stale_file_id_error(err_low):
+                    _tg_file_id_evict(fid_key)
+                    cached_fid = None
                     try:
                         media = media_cls(media=_photo_bio(), caption=safe_caption, parse_mode="HTML")
                         res = edit_media_fn(
                             media=media,
                             chat_id=chat_id,
                             message_id=target_mid,
+                            reply_markup=reply_markup,
+                        )
+                        if fid_key is not None:
+                            _tg_file_id_set(fid_key, _extract_tg_file_id(res))
+                        _remember_msg_kind(chat_id, target_mid, "photo")
+                        _answer_cb(bot, call_id)
+                        return res
+                    except Exception as exc_stale:
+                        err_low = str(exc_stale).lower()
+                        if "message is not modified" in err_low:
+                            _remember_msg_kind(chat_id, target_mid, "photo")
+                            _answer_cb(bot, call_id, "Актуально")
+                            return None
+                        exc = exc_stale
+                if reply_markup is not None and _is_style_rejection(err_low):
+                    try:
+                        media = media_cls(media=_photo_media(), caption=safe_caption, parse_mode="HTML")
+                        res = edit_media_fn(
+                            media=media,
+                            chat_id=chat_id,
+                            message_id=target_mid,
                             reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
                         )
+                        if fid_key is not None:
+                            _tg_file_id_set(fid_key, _extract_tg_file_id(res))
                         _remember_msg_kind(chat_id, target_mid, "photo")
                         _answer_cb(bot, call_id)
                         return res
@@ -2581,19 +2605,43 @@ def send_or_edit_card(
         sent = _call_send_photo(
             send_photo_fn,
             chat_id,
-            _photo_bio(),
+            _photo_media(),
             safe_caption,
             reply_markup,
             silent=is_replace,
         )
     except Exception as exc:
-        if reply_markup is not None and _is_style_rejection(str(exc).lower()):
-            stripped_markup = strip_markup_styles(reply_markup)
+        err_low = str(exc).lower()
+        if cached_fid and _is_stale_file_id_error(err_low):
+            _tg_file_id_evict(fid_key)
+            cached_fid = None
             try:
                 sent = _call_send_photo(
                     send_photo_fn,
                     chat_id,
                     _photo_bio(),
+                    safe_caption,
+                    reply_markup,
+                    silent=is_replace,
+                )
+            except Exception as exc_stale:
+                exc = exc_stale
+                err_low = str(exc).lower()
+            else:
+                if fid_key is not None:
+                    _tg_file_id_set(fid_key, _extract_tg_file_id(sent))
+                _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
+                if target_mid is not None and sent is not None:
+                    _delete_msg(bot, chat_id, target_mid)
+                _answer_cb(bot, call_id)
+                return sent
+        if reply_markup is not None and _is_style_rejection(err_low):
+            stripped_markup = strip_markup_styles(reply_markup)
+            try:
+                sent = _call_send_photo(
+                    send_photo_fn,
+                    chat_id,
+                    _photo_media(),
                     safe_caption,
                     stripped_markup,
                     silent=is_replace,
@@ -2621,6 +2669,8 @@ def send_or_edit_card(
                 call_id=call_id,
             )
 
+    if fid_key is not None:
+        _tg_file_id_set(fid_key, _extract_tg_file_id(sent))
     _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
     if target_mid is not None and sent is not None:
         _delete_msg(bot, chat_id, target_mid)
@@ -2635,17 +2685,175 @@ def send_or_edit_card(
 _RICH_VALID_ALIGNS: frozenset[str] = frozenset({"left", "right", "center"})
 _RICH_IMG_TAG_RE = re.compile(r"<img\b[^>]*?/?>\s*", re.IGNORECASE)
 _RICH_HR_TAG_RE = re.compile(r"<hr\b[^>]*?/?>", re.IGNORECASE)
+_RICH_PRE_BLOCK_RE = re.compile(r"<pre\b[^>]*>.*?</pre>", re.IGNORECASE | re.DOTALL)
+_RICH_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_RICH_BR_NL_DEDUP_RE = re.compile(r"(?:<br\s*/?>[ \t]*\n|\n[ \t]*<br\s*/?>)", re.IGNORECASE)
+_RICH_NL_BEFORE_BLOCK_RE = re.compile(
+    r"\n+(?=[ \t]*(?:</?(?:blockquote|table|thead|tbody|tfoot|tr|td|th|hr|img|p)\b[^>]*>|\x00PRE_\d+\x00))",
+    re.IGNORECASE,
+)
+_RICH_NL_AFTER_BLOCK_RE = re.compile(
+    r"(</?(?:blockquote|table|thead|tbody|tfoot|tr|td|th|hr|img|p)\b[^>]*>|\x00PRE_\d+\x00)[ \t]*\n+",
+    re.IGNORECASE,
+)
 _RICH_TABLE_RE = re.compile(r"<table\b[^>]*>(.*?)</table>", re.IGNORECASE | re.DOTALL)
 _RICH_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
 _RICH_CELL_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
 _RICH_LEFTOVER_TAG_RE = re.compile(
-    r"</?(?:table|thead|tbody|tfoot|tr|td|th|hr|img)\b[^>]*>", re.IGNORECASE
+    r"</?(?:table|thead|tbody|tfoot|tr|td|th|hr|img|br)\b[^>]*>", re.IGNORECASE
 )
 _RICH_MULTI_NL_RE = re.compile(r"\n{3,}")
 
 _TG_RICH_TIMEOUT_SEC = 15
 _TG_RICH_SESSION_LOCK = threading.Lock()
 _TG_RICH_SESSION: Any = None
+
+_TG_FILE_ID_CACHE_LOCK = threading.RLock()
+_TG_FILE_ID_CACHE_MAX = 128
+_TG_FILE_ID_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+
+def _tg_file_id_key(bot: Any, photo_bytes: bytes | None) -> tuple[str, str] | None:
+    if not photo_bytes or not isinstance(photo_bytes, (bytes, bytearray)):
+        return None
+    tok = _get_real_bot_token(bot)
+    if tok is None:
+        return None
+    return (tok.split(":", 1)[0], hashlib.sha256(photo_bytes).hexdigest())
+
+
+def _tg_file_id_get(key: tuple[str, str] | None) -> str | None:
+    if key is None:
+        return None
+    with _TG_FILE_ID_CACHE_LOCK:
+        val = _TG_FILE_ID_CACHE.get(key)
+        if val is not None:
+            _TG_FILE_ID_CACHE.move_to_end(key)
+        return val
+
+
+def _tg_file_id_set(key: tuple[str, str] | None, file_id: str | None) -> None:
+    if key is None or not file_id or not isinstance(file_id, str):
+        return
+    with _TG_FILE_ID_CACHE_LOCK:
+        _TG_FILE_ID_CACHE[key] = file_id
+        _TG_FILE_ID_CACHE.move_to_end(key)
+        while len(_TG_FILE_ID_CACHE) > _TG_FILE_ID_CACHE_MAX:
+            _TG_FILE_ID_CACHE.popitem(last=False)
+
+
+def _tg_file_id_evict(key: tuple[str, str] | None) -> None:
+    if key is None:
+        return
+    with _TG_FILE_ID_CACHE_LOCK:
+        _TG_FILE_ID_CACHE.pop(key, None)
+
+
+def _extract_tg_file_id(res: Any) -> str | None:
+    """Извлекает file_id наибольшего фото из ответа Telegram (Message, dict, Bot API 10.2+ rich_message)."""
+    if res is None or isinstance(res, bool):
+        return None
+
+    def _from_photo_list(photos: Any) -> str | None:
+        if isinstance(photos, (list, tuple)) and photos:
+            last = photos[-1]
+            if isinstance(last, dict):
+                fid = last.get("file_id")
+                return fid if isinstance(fid, str) and fid else None
+            fid = getattr(last, "file_id", None)
+            return fid if isinstance(fid, str) and fid else None
+        return None
+
+    def _from_media_container(media_obj: Any) -> str | None:
+        if media_obj is None:
+            return None
+        if isinstance(media_obj, (list, tuple)):
+            for item in media_obj:
+                fid = _from_media_container(item)
+                if fid:
+                    return fid
+            return None
+        if isinstance(media_obj, dict):
+            fid = _from_photo_list(media_obj.get("photo"))
+            if fid:
+                return fid
+            direct = media_obj.get("file_id")
+            if isinstance(direct, str) and direct:
+                return direct
+            nested = media_obj.get("media")
+            if nested is not None and nested is not media_obj:
+                return _from_media_container(nested)
+            return None
+        fid = _from_photo_list(getattr(media_obj, "photo", None))
+        if fid:
+            return fid
+        direct = getattr(media_obj, "file_id", None)
+        if isinstance(direct, str) and direct:
+            return direct
+        nested = getattr(media_obj, "media", None)
+        if nested is not None and nested is not media_obj:
+            return _from_media_container(nested)
+        return None
+
+    if isinstance(res, dict):
+        fid = _from_photo_list(res.get("photo"))
+        if fid:
+            return fid
+        rm = res.get("rich_message")
+        if isinstance(rm, dict):
+            fid = _from_media_container(rm.get("media"))
+            if fid:
+                return fid
+        return _from_media_container(res.get("media"))
+
+    fid = _from_photo_list(getattr(res, "photo", None))
+    if fid:
+        return fid
+    rm = getattr(res, "rich_message", None)
+    if rm is not None:
+        rm_media = rm.get("media") if isinstance(rm, dict) else getattr(rm, "media", None)
+        fid = _from_media_container(rm_media)
+        if fid:
+            return fid
+    return _from_media_container(getattr(res, "media", None))
+
+
+def _is_stale_file_id_error(err_low: str) -> bool:
+    return (
+        "wrong file identifier" in err_low
+        or "wrong remote file identifier" in err_low
+        or "file_id" in err_low
+        or "invalid file" in err_low
+        or "bad file" in err_low
+        or "failed to get http url content" in err_low
+    )
+
+
+def _normalize_rich_html_newlines(html: str) -> str:
+    """Нормализует \n -> <br/> для Telegram Rich Message HTML без порчи <pre> и блочных тегов."""
+    if not html:
+        return ""
+    text = str(html).replace("\r\n", "\n").replace("\r", "\n")
+    pre_blocks: list[str] = []
+
+    def _stash_pre(m: re.Match[str]) -> str:
+        idx = len(pre_blocks)
+        pre_blocks.append(m.group(0))
+        return f"\x00PRE_{idx}\x00"
+
+    text = _RICH_PRE_BLOCK_RE.sub(_stash_pre, text)
+    while True:
+        deduped = _RICH_BR_NL_DEDUP_RE.sub("<br/>", text)
+        if deduped == text:
+            break
+        text = deduped
+    text = _RICH_NL_BEFORE_BLOCK_RE.sub("", text)
+    text = _RICH_NL_AFTER_BLOCK_RE.sub(r"\1", text)
+    text = _RICH_MULTI_NL_RE.sub("\n\n", text)
+    text = text.replace("\n", "<br/>")
+    for idx, block in enumerate(pre_blocks):
+        text = text.replace(f"\x00PRE_{idx}\x00", block)
+    return text
 
 
 def rich_divider() -> str:
@@ -2764,6 +2972,7 @@ def rich_to_plain_html(rich_html: str) -> str:
     text = _RICH_IMG_TAG_RE.sub("", text)
     text = _RICH_TABLE_RE.sub(_convert_rich_table_to_plain, text)
     text = _RICH_HR_TAG_RE.sub("\n", text)
+    text = _RICH_BR_TAG_RE.sub("\n", text)
     text = _RICH_LEFTOVER_TAG_RE.sub("", text)
     text = _RICH_MULTI_NL_RE.sub("\n\n", text).strip()
     return truncate_tg_html(text, 4096)
@@ -2866,20 +3075,28 @@ def _serialize_reply_markup_dict(reply_markup: Any) -> dict[str, Any] | None:
     return None
 
 
-def _build_rich_message_payload(rich_html: str, photo_bytes: bytes | None) -> dict[str, Any]:
+def _build_rich_message_payload(
+    rich_html: str,
+    photo_bytes: bytes | None,
+    *,
+    cached_file_id: str | None = None,
+) -> dict[str, Any]:
     html_payload = str(rich_html or "")
-    if photo_bytes is not None:
+    if photo_bytes is not None or cached_file_id:
         if "tg://photo?id=banner" not in html_payload:
             html_payload = '<img src="tg://photo?id=banner"/>\n' + html_payload
+        html_payload = _normalize_rich_html_newlines(html_payload)
+        media_ref = cached_file_id if cached_file_id else "attach://banner_img"
         return {
             "html": html_payload,
             "media": [
                 {
                     "id": "banner",
-                    "media": {"type": "photo", "media": "attach://banner_img"},
+                    "media": {"type": "photo", "media": media_ref},
                 }
             ],
         }
+    html_payload = _normalize_rich_html_newlines(html_payload)
     return {"html": html_payload}
 
 
@@ -2963,25 +3180,52 @@ def _fallback_send_plain(
 ) -> Any:
     if photo_bytes is not None:
         caption = truncate_tg_html(plain_html, _TG_CAPTION_LIMIT)
+        fid_key = _tg_file_id_key(bot, photo_bytes)
+        cached_fid = _tg_file_id_get(fid_key)
+        photo_arg: Any = cached_fid if cached_fid else photo_bytes
         try:
             sent = bot.send_photo(
                 chat_id,
-                photo_bytes,
+                photo_arg,
                 caption=caption,
                 parse_mode="HTML",
                 reply_markup=reply_markup,
             )
+            if fid_key is not None:
+                _tg_file_id_set(fid_key, _extract_tg_file_id(sent))
             _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
             return sent
         except Exception as exc:
-            if reply_markup is not None and _is_style_rejection(str(exc).lower()):
+            err_low = str(exc).lower()
+            if cached_fid and _is_stale_file_id_error(err_low):
+                _tg_file_id_evict(fid_key)
+                cached_fid = None
+                photo_arg = photo_bytes
+                try:
+                    sent = bot.send_photo(
+                        chat_id,
+                        photo_bytes,
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=reply_markup,
+                    )
+                    if fid_key is not None:
+                        _tg_file_id_set(fid_key, _extract_tg_file_id(sent))
+                    _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
+                    return sent
+                except Exception as exc_stale:
+                    exc = exc_stale
+                    err_low = str(exc).lower()
+            if reply_markup is not None and _is_style_rejection(err_low):
                 sent = bot.send_photo(
                     chat_id,
-                    photo_bytes,
+                    photo_arg,
                     caption=caption,
                     parse_mode="HTML",
-                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in str(exc).lower()),
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
                 )
+                if fid_key is not None:
+                    _tg_file_id_set(fid_key, _extract_tg_file_id(sent))
                 _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
                 return sent
             raise
@@ -3028,7 +3272,10 @@ def send_rich_card(
     """Отправляет Telegram Bot API 10.2+ Rich Message с авто-fallback на legacy photo/text."""
     token = _get_real_bot_token(bot)
     if token is not None:
-        rich_msg = _build_rich_message_payload(rich_html, photo_bytes)
+        fid_key = _tg_file_id_key(bot, photo_bytes)
+        cached_fid = _tg_file_id_get(fid_key)
+        rich_msg = _build_rich_message_payload(rich_html, photo_bytes, cached_file_id=cached_fid)
+        upload_bytes = None if cached_fid else photo_bytes
         try:
             ok, result, err_desc = _post_tg_rich_method(
                 token,
@@ -3036,8 +3283,21 @@ def send_rich_card(
                 chat_id=chat_id,
                 rich_message=rich_msg,
                 reply_markup=reply_markup,
-                photo_bytes=photo_bytes,
+                photo_bytes=upload_bytes,
             )
+            if not ok and cached_fid and _is_stale_file_id_error(err_desc.lower()):
+                _tg_file_id_evict(fid_key)
+                cached_fid = None
+                rich_msg = _build_rich_message_payload(rich_html, photo_bytes, cached_file_id=None)
+                upload_bytes = photo_bytes
+                ok, result, err_desc = _post_tg_rich_method(
+                    token,
+                    "sendRichMessage",
+                    chat_id=chat_id,
+                    rich_message=rich_msg,
+                    reply_markup=reply_markup,
+                    photo_bytes=upload_bytes,
+                )
             if not ok and reply_markup is not None and _is_style_rejection(err_desc.lower()):
                 ok, result, err_desc = _post_tg_rich_method(
                     token,
@@ -3045,9 +3305,11 @@ def send_rich_card(
                     chat_id=chat_id,
                     rich_message=rich_msg,
                     reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_desc.lower()),
-                    photo_bytes=photo_bytes,
+                    photo_bytes=upload_bytes,
                 )
             if ok:
+                if fid_key is not None:
+                    _tg_file_id_set(fid_key, _extract_tg_file_id(result))
                 parsed = _parse_tg_message_result(result, chat_id)
                 _remember_msg_kind(chat_id, getattr(parsed, "message_id", None), "rich")
                 return parsed
@@ -3094,7 +3356,10 @@ def edit_rich_card(
 
     token = _get_real_bot_token(bot)
     if token is not None:
-        rich_msg = _build_rich_message_payload(rich_html, photo_bytes)
+        fid_key = _tg_file_id_key(bot, photo_bytes)
+        cached_fid = _tg_file_id_get(fid_key)
+        rich_msg = _build_rich_message_payload(rich_html, photo_bytes, cached_file_id=cached_fid)
+        upload_bytes = None if cached_fid else photo_bytes
         try:
             ok, result, err_desc = _post_tg_rich_method(
                 token,
@@ -3103,12 +3368,30 @@ def edit_rich_card(
                 message_id=message_id,
                 rich_message=rich_msg,
                 reply_markup=reply_markup,
-                photo_bytes=photo_bytes,
+                photo_bytes=upload_bytes,
             )
             err_low = err_desc.lower()
             if not ok and "message is not modified" in err_low:
                 _remember_msg_kind(chat_id, message_id, "rich")
                 return True
+            if not ok and cached_fid and _is_stale_file_id_error(err_low):
+                _tg_file_id_evict(fid_key)
+                cached_fid = None
+                rich_msg = _build_rich_message_payload(rich_html, photo_bytes, cached_file_id=None)
+                upload_bytes = photo_bytes
+                ok, result, err_desc = _post_tg_rich_method(
+                    token,
+                    "editMessageText",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    rich_message=rich_msg,
+                    reply_markup=reply_markup,
+                    photo_bytes=upload_bytes,
+                )
+                err_low = err_desc.lower()
+                if not ok and "message is not modified" in err_low:
+                    _remember_msg_kind(chat_id, message_id, "rich")
+                    return True
             if not ok and reply_markup is not None and _is_style_rejection(err_low):
                 ok, result, err_desc = _post_tg_rich_method(
                     token,
@@ -3117,12 +3400,14 @@ def edit_rich_card(
                     message_id=message_id,
                     rich_message=rich_msg,
                     reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
-                    photo_bytes=photo_bytes,
+                    photo_bytes=upload_bytes,
                 )
                 if not ok and "message is not modified" in err_desc.lower():
                     _remember_msg_kind(chat_id, message_id, "rich")
                     return True
             if ok:
+                if fid_key is not None:
+                    _tg_file_id_set(fid_key, _extract_tg_file_id(result))
                 _remember_msg_kind(chat_id, message_id, "rich")
                 return _parse_tg_message_result(result, chat_id)
             log.debug(
