@@ -14,6 +14,9 @@ from cardinal.tg_ui.kit import (
     _fmt_price_rub,
     _trim_text,
     period_cutoffs,
+    rich_data_table,
+    rich_divider,
+    rich_kv_table,
 )
 
 log = logging.getLogger("starvell.tg_ui.orders")
@@ -45,7 +48,7 @@ class OrdersScreensMixin:
         start = page * _CHATS_PER_PAGE
         chunk = chats[start : start + _CHATS_PER_PAGE]
 
-        lines: list[str] = []
+        kv_rows: list[tuple[str, str]] = []
         kb = InlineKeyboardMarkup(row_width=2)
 
         for c in chunk:
@@ -63,14 +66,14 @@ class OrdersScreensMixin:
                 snippet = str(last_msg.get("content") or "").replace("\n", " ").strip()
             elif isinstance(last_msg, str):
                 snippet = last_msg.replace("\n", " ").strip()
-            snip_part = f": {_esc(_trim_text(snippet, 44))}" if snippet else ""
-            lines.append(f"{badge}<b>{_esc(display_name)}</b>{snip_part}")
+            snip_val = _esc(_trim_text(snippet, 36)) if snippet else "—"
+            kv_rows.append((f"{badge}<b>{_esc(display_name)}</b>", snip_val))
             btn_prefix = "🔵 " if unread > 0 else "💬 "
             kb.add(_btn(f"{btn_prefix}{_trim_text(display_name, 24)}", f"sc:ch:{sid}"))
 
         header = f"💬 <b>Чаты Starvell ({total})</b> · стр. {page + 1}/{pages}"
-        body = "\n".join(lines) if lines else "Активных чатов нет."
-        text = f"{header}\n\n{body}"
+        body = rich_kv_table(kv_rows) if kv_rows else "Активных чатов нет."
+        text = f"{header}\n{rich_divider()}\n{body}"
 
         if pages > 1:
             nav_btns = []
@@ -154,7 +157,7 @@ class OrdersScreensMixin:
             body = "<blockquote expandable>" + "\n".join(msg_lines) + "</blockquote>"
         else:
             body = "\n".join(msg_lines)
-        text = f"{header}\n\n{body}"
+        text = f"{header}\n{rich_divider()}\n{body}"
 
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
@@ -197,11 +200,18 @@ class OrdersScreensMixin:
             except Exception as exc:
                 log.debug("orders_text_and_kb stats err: %s", exc)
 
-        text = (
-            "🛒 <b>Заказы Starvell</b>\n\n"
-            f"<blockquote>• Сегодня: <b>{today_orders}</b> · <b>{_fmt_price_rub(today_rev)}</b>\n"
-            f"• За 7 дней: <b>{week_orders}</b> · <b>{_fmt_price_rub(week_rev)}</b></blockquote>"
+        orders_tbl = rich_data_table(
+            ("", "Заказы", "Выручка"),
+            (
+                ("Сегодня", f"<b>{today_orders}</b>", f"<b>{_fmt_price_rub(today_rev)}</b>"),
+                ("7 дней", f"<b>{week_orders}</b>", f"<b>{_fmt_price_rub(week_rev)}</b>"),
+            ),
+            alignments=("left", "right", "right"),
+            striped=True,
+            bordered=False,
+            compact=True,
         )
+        text = f"🛒 <b>Заказы Starvell</b>\n{rich_divider()}\n{orders_tbl}"
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn("🔄 Обновить", "sc:orders:r"),

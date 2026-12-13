@@ -25,6 +25,8 @@ from cardinal.tg_ui.kit import (
     _sanitize_pycompile_error,
     _short_cb_key,
     _trim_text,
+    rich_divider,
+    rich_kv_table,
 )
 
 log = logging.getLogger("starvell.tg_ui.plugins")
@@ -246,20 +248,20 @@ class PluginsScreensMixin:
 
         page_suffix = f" · стр. {page + 1}/{pages}" if pages > 1 else ""
         header = f"🧩 <b>Плагины ({active_cnt} акт. / {disabled_cnt} откл.)</b>{page_suffix}"
-        item_lines: list[str] = []
+        kv_rows: list[tuple[str, str]] = []
         kb = InlineKeyboardMarkup(row_width=1)
 
         for fname, is_act in chunk:
             icon = "🟢" if is_act else "🔴"
             meta = self._read_plugin_meta(fname)
             disp_name = _trim_text(meta["name"], 32)
-            item_lines.append(f"{icon} <b>{_esc(disp_name)}</b>")
+            kv_rows.append((f"<b>{_esc(disp_name)}</b>", icon))
             pkey = _short_cb_key(fname)
             kb.add(_btn(f"{icon} {_trim_text(meta['name'], 28)}", f"sc:pv:{pkey}"))
 
         body = (
-            "\n".join(item_lines)
-            if item_lines
+            rich_kv_table(kv_rows)
+            if kv_rows
             else "Плагины не установлены. Нажмите «➕ Загрузить плагин» ниже."
         )
 
@@ -274,7 +276,7 @@ class PluginsScreensMixin:
 
         kb.row(_btn("➕ Загрузить плагин", "sc:padd", style="success"))
         kb.row(_btn("⬅️ Назад", "sc:main"))
-        return f"{header}\n\n{body}", kb
+        return f"{header}\n{rich_divider()}\n{body}", kb
 
     def plugin_card_text_and_kb(self, fname: str, notice: str = "") -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
@@ -293,15 +295,21 @@ class PluginsScreensMixin:
         cmds = meta.get("commands") or []
         cmd_lines = ", ".join(f"<code>/{_esc(c)}</code>" for c, _ in cmds)
 
-        lines = [
-            f"🧩 <b>{_esc(_trim_text(meta['name'], 120))}</b>",
-            f"Статус: <b>{status_str}</b>",
-            f"Версия: <code>{_esc(_trim_text(meta['version'], 40))}</code>",
-            f"Автор: {_esc(_trim_text(meta['author'], 80))}",
-            f"Описание: {_esc(_trim_text(meta['description'], 400, single_line=False))}",
+        kv_rows: list[tuple[str, str]] = [
+            ("Статус", f"<b>{status_str}</b>"),
+            ("Версия", f"<code>{_esc(_trim_text(meta['version'], 40))}</code>"),
+            ("Автор", _esc(_trim_text(meta["author"], 80))),
         ]
         if cmd_lines:
-            lines.append(f"Команды: {cmd_lines}")
+            kv_rows.append(("Команды", cmd_lines))
+        desc_esc = _esc(_trim_text(meta["description"], 400, single_line=False))
+        lines = [
+            f"🧩 <b>{_esc(_trim_text(meta['name'], 120))}</b>",
+            rich_divider(),
+            rich_kv_table(kv_rows),
+            rich_divider(),
+            f"<blockquote>{desc_esc}</blockquote>",
+        ]
         if notice:
             lines.append(f"\n{notice}")
 
@@ -355,7 +363,7 @@ class PluginsScreensMixin:
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
-            _btn("🔄 Перезапустить", "sc:rst:ok", style="danger"),
+            _btn("🔄 Перезапуск", "sc:rst:ok", style="danger"),
             _btn("✖️ Отмена", back_cb),
         )
         return text, kb

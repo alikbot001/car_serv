@@ -16,6 +16,8 @@ from cardinal.tg_ui.kit import (
     _redact_secrets,
     _safe_int,
     _trim_text,
+    rich_divider,
+    rich_kv_table,
 )
 from cardinal.tg_ui.screens_main import _collect_system_metrics
 
@@ -36,21 +38,29 @@ class SettingsScreensMixin:
         ar_text = (self.store.get("auto_reply_text") or "").strip()
         bump_min = max(30, _safe_int(self.store.get("auto_bump_interval_min"), 240))
 
+        cfg_kv = rich_kv_table([
+            ("Онлайн", "🟢" if eo else "🔴"),
+            ("Поднятие", f"{'🟢' if ab else '🔴'} ({bump_min} мин)"),
+            ("Приветствие", "🟢" if ar else "🔴"),
+            ("Автовосстановление", "🟢" if arest else "🔴"),
+            ("Автоотключение", "🟢" if adis else "🔴"),
+        ])
+        ar_preview = _esc(_trim_text(ar_text, 100)) if ar_text else "—"
         text = (
-            "⚙️ <b>Настройки Starvell Cardinal</b>\n\n"
-            f"Онлайн: <b>{'ВКЛ' if eo else 'ВЫКЛ'}</b> · Автоподнятие: <b>{'ВКЛ' if ab else 'ВЫКЛ'}</b> ({bump_min} мин)\n"
-            f"Приветствие: <b>{'ВКЛ' if ar else 'ВЫКЛ'}</b>\n"
-            f"Автовосстановление: <b>{'ВКЛ' if arest else 'ВЫКЛ'}</b>\n"
-            f"Автоотключение: <b>{'ВКЛ' if adis else 'ВЫКЛ'}</b>\n"
-            f"📝 Текст: <code>{_esc(_trim_text(ar_text, 100)) if ar_text else '—'}</code>"
+            f"⚙️ <b>Настройки Starvell Cardinal</b>\n"
+            f"{rich_divider()}\n"
+            f"{cfg_kv}\n"
+            f"{rich_divider()}\n"
+            f"📝 <b>Текст приветствия</b>\n"
+            f"<blockquote>{ar_preview}</blockquote>"
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn(f"{'🟢' if eo else '🔴'} Онлайн", "sc:tg:eo"),
-            _btn(f"{'🟢' if ab else '🔴'} Автоподнятие", "sc:tg:ab"),
+            _btn(f"{'🟢' if ab else '🔴'} Поднятие", "sc:tg:ab"),
         )
         kb.add(
-            _btn(f"⏱ Поднятие: {bump_min}м", "sc:tg:abi"),
+            _btn(f"⏱ Раз в {bump_min}м", "sc:tg:abi"),
             _btn("✏️ Текст", "sc:edit:ar"),
         )
         kb.add(_btn(f"{'🟢' if ar else '🔴'} Приветствие", "sc:tg:ar"))
@@ -58,11 +68,11 @@ class SettingsScreensMixin:
         kb.add(_btn(f"{'🟢' if adis else '🔴'} Автоотключение", "sc:tg:adis"))
         kb.add(
             _btn("⭐ Отзывы", "sc:rev"),
-            _btn("🤖 Автоответчик", "sc:rules"),
+            _btn("🤖 Автоответ", "sc:rules"),
         )
         kb.add(
             _btn("🔔 Уведомления", "sc:ntf"),
-            _btn("🚫 Чёрный список", "sc:bl"),
+            _btn("🚫 Блок-лист", "sc:bl"),
         )
         kb.add(
             _btn("🔧 Тех. раздел", "sc:tech"),
@@ -82,9 +92,11 @@ class SettingsScreensMixin:
 
         if not res.get("ok"):
             err = _esc(res.get("error") or "Не удалось проверить обновления.")
+            err_kv = rich_kv_table([("Текущая версия", f"<b>v{_esc(local_ver)}</b>")])
             text = (
-                "⬆️ <b>Обновления Starvell Cardinal</b>\n\n"
-                f"Текущая версия: <b>v{_esc(local_ver)}</b>\n"
+                f"⬆️ <b>Обновления Starvell Cardinal</b>\n"
+                f"{rich_divider()}\n"
+                f"{err_kv}\n\n"
                 f"❌ {err}"
             )
             kb.add(_btn("🔄 Проверить снова", "sc:upd"))
@@ -93,14 +105,20 @@ class SettingsScreensMixin:
 
         remote_ver = str(res.get("remote_version") or local_ver)
         changelog = str(res.get("changelog") or "").strip()
+        ver_kv = rich_kv_table([
+            ("Текущая версия", f"<b>v{_esc(local_ver)}</b>"),
+            ("Последняя версия", f"<b>v{_esc(remote_ver)}</b>"),
+        ])
         lines = [
             "⬆️ <b>Обновления Starvell Cardinal</b>",
-            "",
-            f"Текущая версия: <b>v{_esc(local_ver)}</b>",
-            f"Последняя версия: <b>v{_esc(remote_ver)}</b>",
+            rich_divider(),
+            ver_kv,
         ]
         if changelog:
-            lines.append(f"\n📝 <b>Что нового:</b>\n{_esc(_trim_text(changelog, 500, single_line=False))}")
+            lines.append(
+                f"{rich_divider()}\n📝 <b>Что нового</b>\n"
+                f"<blockquote>{_esc(_trim_text(changelog, 500, single_line=False))}</blockquote>"
+            )
 
         if res.get("update_available"):
             lines.append("\nДоступна новая версия. Настройки, история и плагины сохранятся.")
@@ -116,10 +134,16 @@ class SettingsScreensMixin:
 
         api_st = "🟢 подключён" if getattr(self.cardinal, "api", None) else "🔴 нет"
         web_st = "🟢 активна" if getattr(self.cardinal, "web", None) else "🔴 не задана"
+        tech_kv = rich_kv_table([
+            ("Версия", f"<b>v{_esc(STARVELL_VERSION)}</b>"),
+            ("API", api_st),
+            ("Веб-сессия", web_st),
+        ])
         text = (
-            "🔧 <b>Технический раздел</b>\n\n"
-            f"Версия: <b>v{_esc(STARVELL_VERSION)}</b>\n"
-            f"API: {api_st} · Веб-сессия: {web_st}\n\n"
+            f"🔧 <b>Технический раздел</b>\n"
+            f"{rich_divider()}\n"
+            f"{tech_kv}\n"
+            f"{rich_divider()}\n"
             "Ключи доступа, комиссии категорий, системная диагностика и перезапуск."
         )
         kb = InlineKeyboardMarkup(row_width=2)
@@ -139,14 +163,16 @@ class SettingsScreensMixin:
 
         m = _collect_system_metrics(self.cardinal)
         web_st = "🟢 активна" if getattr(self.cardinal, "web", None) else "🔴 не задана"
-        text = (
-            "🖥 <b>Диагностика системы</b>\n\n"
-            f"📦 Версия: <b>v{_esc(STARVELL_VERSION)}</b>\n"
-            f"🧠 RAM: <b>{m['ram_mb']} MB</b> · ⚙️ CPU: <b>{m['cpu_pct']}%</b>\n"
-            f"⏱ Uptime: <b>{_esc(m['uptime_str'])}</b> · 🧵 Потоки: <b>{m['threads']}</b>\n"
-            f"📡 Poll: <b>{m['poll_ms']} ms</b>\n"
-            f"🌐 Веб-сессия: {web_st}"
-        )
+        diag_kv = rich_kv_table([
+            ("📦 Версия:", f"<b>v{_esc(STARVELL_VERSION)}</b>"),
+            ("🧠 RAM:", f"<b>{m['ram_mb']} MB</b>"),
+            ("⚙️ CPU:", f"<b>{m['cpu_pct']}%</b>"),
+            ("⏱ Uptime:", f"<b>{_esc(m['uptime_str'])}</b>"),
+            ("🧵 Потоки:", f"<b>{m['threads']}</b>"),
+            ("📡 Poll:", f"<b>{m['poll_ms']} ms</b>"),
+            ("🌐 Веб-сессия:", web_st),
+        ])
+        text = f"🖥 <b>Диагностика системы</b>\n{rich_divider()}\n{diag_kv}"
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn("🔄 Обновить", "sc:tech:diag:r"),
@@ -162,13 +188,13 @@ class SettingsScreensMixin:
         sid_mask = mask_secret(os.environ.get("STARVELL_SID", ""))
         web_st = "🟢 активна" if self.cardinal.web else "🔴 не задана"
 
-        text = (
-            "🔑 <b>API и Куки Starvell</b>\n\n"
-            f"API-ключ: <code>{_esc(api_mask)}</code>\n"
-            f"Session: <code>{_esc(sess_mask)}</code>\n"
-            f"SID: <code>{_esc(sid_mask)}</code>\n"
-            f"Веб-сессия: {web_st}"
-        )
+        creds_kv = rich_kv_table([
+            ("API-ключ", f"<code>{_esc(api_mask)}</code>"),
+            ("Session", f"<code>{_esc(sess_mask)}</code>"),
+            ("SID", f"<code>{_esc(sid_mask)}</code>"),
+            ("Веб-сессия", web_st),
+        ])
+        text = f"🔑 <b>API и Куки Starvell</b>\n{rich_divider()}\n{creds_kv}"
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn("🔑 API-ключ", "sc:set:api", style="primary"),

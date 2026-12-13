@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import html as _html
 import io
+import json
 import logging
 import math
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Sequence
 
 from cardinal.core.env import mask_secret
@@ -24,19 +26,26 @@ log = logging.getLogger("starvell.ui_kit")
 __all__ = [
     "VALID_STYLES",
     "ProgressAnimator",
+    "_get_tg_rich_session",
     "draw_chart_icon",
     "draw_star_icon",
     "draw_status_dot",
     "draw_warning_icon",
     "edit_progress_status",
+    "edit_rich_card",
     "format_user_error",
     "is_photo_message",
     "make_button",
     "period_cutoffs",
     "render_dashboard_card",
     "render_section_banner",
+    "rich_data_table",
+    "rich_divider",
+    "rich_kv_table",
+    "rich_to_plain_html",
     "safe_edit_text",
     "send_or_edit_card",
+    "send_rich_card",
     "strip_markup_styles",
     "truncate_tg_html",
 ]
@@ -910,15 +919,15 @@ def _load_theme_background(
             top = max(0, (new_h - height) // 2)
             cropped = resized.crop((left, top, left + width, top + height)).convert("RGBA")
 
-        # Плавный правосторонний градиент читаемости:
-        # — x <= 460px: alpha = 0 (левые 42% и 3D-объект полностью открыты);
-        # — 460px .. 740px: smoothstep 0 -> 114;
-        # — 740px .. 1280px: мягкий довод 114 -> 135 (глубокий изумрудно-чёрный, шёлк виден).
+        # Плавный обсидианово-изумрудный виньеточный градиент читаемости:
+        # — x <= 435px: alpha = 0 (левый 3D hero-объект 100% чёткий, яркий и нетронутый);
+        # — 435px .. 680px: плавный smoothstep 0 -> 134 (мягкий вход в правую зону с x >= 475);
+        # — 680px .. 1280px: бархатный довод 134 -> 162 для максимального контраста текста и стекла.
         grad_w = width
         alpha_strip = Image.new("L", (grad_w, 1), 0)
         apx = alpha_strip.load()
-        fade_start = width * (460.0 / 1280.0)
-        fade_mid = width * (740.0 / 1280.0)
+        fade_start = width * (435.0 / 1280.0)
+        fade_mid = width * (680.0 / 1280.0)
         fade_span = max(1.0, fade_mid - fade_start)
         tail_span = max(1.0, width - fade_mid)
 
@@ -928,14 +937,14 @@ def _load_theme_background(
             elif x <= fade_mid:
                 t = (x - fade_start) / fade_span
                 eased = t * t * (3.0 - 2.0 * t)
-                a = int(round(114.0 * eased))
+                a = int(round(134.0 * eased))
             else:
                 t2 = (x - fade_mid) / tail_span
-                a = int(round(114.0 + 21.0 * t2))
+                a = int(round(134.0 + 28.0 * t2))
             apx[x, 0] = a
 
         alpha_mask = alpha_strip.resize((width, height), resample=Image.NEAREST)
-        overlay = Image.new("RGBA", (width, height), (3, 15, 11, 255))
+        overlay = Image.new("RGBA", (width, height), (4, 14, 11, 255))
         overlay.putalpha(alpha_mask)
         composited = Image.alpha_composite(cropped, overlay)
         alpha_strip.close()
@@ -1224,12 +1233,13 @@ def _render_frosted_dashboard_card(
     )
     accent_hex = str(meta.get("accent", "#E2C275"))
     accent_rgb = _hex_to_rgb(accent_hex)
+    gold_rgb = (212, 175, 55)  # Champagne-gold hairline #D4AF37
     resolved_sub = clean_subtitle or _sanitize_card_text(meta.get("subtitle", ""))
 
-    # Правая 58% телеметрическая зона (540..1225px) — левые 42% (0..530px) полностью свободны для 3D-объекта!
-    zone_x0 = 540
-    zone_x1 = 1225
-    zone_w = zone_x1 - zone_x0  # 685px
+    # Правая телеметрическая зона (515..1228px) — левый 3D-объект (0..~435px) полностью свободен!
+    zone_x0 = 515
+    zone_x1 = 1228
+    zone_w = zone_x1 - zone_x0  # 713px
 
     f_title_lg = _get_font(40, bold=True)
     if _is_legacy_bitmap_font(f_title_lg):
@@ -1269,33 +1279,34 @@ def _render_frosted_dashboard_card(
         by1 = 88
         badge_coords = (bx0, by0, bx1, by1)
         br, bg_c, bb = _hex_to_rgb(_lift_banner_color(badge_color))
-        # Внешнее мягкое свечение + тёмно-изумрудное стекло + яркий контур
-        od.rounded_rectangle([bx0 - 5, by0 - 5, bx1 + 5, by1 + 5], radius=26, fill=(br, bg_c, bb, 44))
+        # Обсидианово-стеклянная статус-пилюля с деликатным ореолом и 1px контуром
+        od.rounded_rectangle([bx0 - 4, by0 - 4, bx1 + 4, by1 + 4], radius=25, fill=(br, bg_c, bb, 30))
         od.rounded_rectangle(
             [bx0, by0, bx1, by1],
             radius=22,
-            fill=(6, 22, 16, 208),
-            outline=(br, bg_c, bb, 230),
-            width=2,
+            fill=(10, 22, 18, 210),
+            outline=(br, bg_c, bb, 190),
+            width=1,
         )
-        od.rounded_rectangle([bx0 + 2, by0 + 2, bx1 - 2, by1 - 2], radius=20, fill=(br, bg_c, bb, 38))
+        od.rounded_rectangle([bx0 + 1, by0 + 1, bx1 - 1, by1 - 1], radius=21, fill=(br, bg_c, bb, 24))
+        od.line([bx0 + 20, by0 + 1, bx1 - 20, by0 + 1], fill=(255, 255, 255, 38), width=1)
         dot_cx = bx0 + 22
         dot_cy = (by0 + by1) / 2.0
-        od.ellipse([dot_cx - 10, dot_cy - 10, dot_cx + 10, dot_cy + 10], fill=(br, bg_c, bb, 115))
+        od.ellipse([dot_cx - 9, dot_cy - 9, dot_cx + 9, dot_cy + 9], fill=(br, bg_c, bb, 105))
 
-    max_title_w = zone_w - (badge_w + 20 if badge_w else 0)
+    max_title_w = zone_w - (badge_w + 22 if badge_w else 0)
     f_title = f_title_lg if _text_width(od, clean_title, f_title_lg) <= max_title_w else f_title_sm
 
-    # Тонкая золотая разделительная линия под шапкой
+    # Тонкий шампань-золотой разделитель (#D4AF37) под шапкой
     header_sep_y = 132
     od.line(
         [zone_x0, header_sep_y, zone_x1, header_sep_y],
-        fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 82),
+        fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 70),
         width=1,
     )
     od.line(
-        [zone_x0, header_sep_y, zone_x0 + 110, header_sep_y],
-        fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 185),
+        [zone_x0, header_sep_y, zone_x0 + 96, header_sep_y],
+        fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 215),
         width=2,
     )
 
@@ -1384,18 +1395,18 @@ def _render_frosted_dashboard_card(
             cy1 = cards_y0 + cards_h
             card_boxes.append((cx0, cy0, cx1, cy1, s_lbl, s_val, s_col))
 
-            # Матовое изумрудное стекло rgba(10, 26, 20, 175) + тонкая золотая рамка
+            # Обсидиановое стекло rgba(10, 22, 18, 175) + тонкий 1px кант шампань-золота (#D4AF37)
             od.rounded_rectangle(
                 [cx0, cy0, cx1, cy1],
                 radius=18,
-                fill=(10, 26, 20, 175),
-                outline=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 96),
+                fill=(10, 22, 18, 175),
+                outline=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 70),
                 width=1,
             )
-            # Деликатный верхний блик стекла
+            # Деликатный 1px верхний блик-кант шампань-золота
             od.line(
-                [cx0 + 20, cy0 + 1, cx1 - 20, cy0 + 1],
-                fill=(255, 255, 255, 34),
+                [cx0 + 18, cy0 + 1, cx1 - 18, cy0 + 1],
+                fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 115),
                 width=1,
             )
 
@@ -1581,7 +1592,7 @@ def render_section_banner(
     safe_theme = _THEME_SAFE_RE.sub("", str(bg_theme).strip().lower())
     meta = _THEME_META.get(safe_theme, _THEME_META["cardinal"])
     accent_hex = str(meta.get("accent", "#E2C275"))
-    accent_rgb = _hex_to_rgb(accent_hex)
+    gold_rgb = (212, 175, 55)  # Champagne-gold hairline #D4AF37
 
     clean_brand = _sanitize_card_text(brand).upper()
     clean_title = _sanitize_card_text(title) or "Starvell"
@@ -1589,10 +1600,10 @@ def render_section_banner(
     clean_badge = _sanitize_card_text(badge_text)
     clean_footer = _sanitize_card_text(footer_text)
 
-    # Правая зона (568..1225px) — левый 3D-объект (включая бриллиант reseller) имеет чистый воздух!
-    zone_x0 = 568
-    zone_x1 = 1225
-    zone_w = zone_x1 - zone_x0  # 657px
+    # Правая зона (535..1228px) — левый 3D hero-объект (0..~435px) полностью свободен!
+    zone_x0 = 535
+    zone_x1 = 1228
+    zone_w = zone_x1 - zone_x0  # 693px
 
     f_title_xl = _get_font(84, bold=True)
     f_title_lg = _get_font(70, bold=True)
@@ -1641,12 +1652,12 @@ def render_section_banner(
     center_y = 352.0
     cur_y = max(68.0, center_y - total_block_h / 2.0)
 
-    # 1. Деликатная золотая акцент-полоска сверху
+    # 1. Деликатная шампань-золотая (#D4AF37) акцент-полоска сверху
     bar_y = int(round(cur_y))
     od.rounded_rectangle(
-        [zone_x0, bar_y, zone_x0 + 68, bar_y + bar_h],
+        [zone_x0, bar_y, zone_x0 + 72, bar_y + 3],
         radius=2,
-        fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 225),
+        fill=(gold_rgb[0], gold_rgb[1], gold_rgb[2], 230),
     )
     cur_y += bar_h + gap_bar_brand
 
@@ -1663,7 +1674,7 @@ def render_section_banner(
     elif clean_badge:
         cur_y += gap_to_badge
 
-    # 2. Стеклянная пилюля-бейдж с мягким свечением
+    # 2. Обсидианово-стеклянная пилюля-бейдж с деликатным 1px кантом и мягким свечением
     badge_coords: tuple[int, int, int, int] | None = None
     badge_color = _resolve_badge_tone_color(badge_tone, accent_hex=accent_hex)
     badge_fit = ""
@@ -1676,18 +1687,19 @@ def render_section_banner(
         by1 = by0 + badge_h
         badge_coords = (bx0, by0, bx1, by1)
         br, bg_c, bb = _hex_to_rgb(badge_color)
-        od.rounded_rectangle([bx0 - 6, by0 - 6, bx1 + 6, by1 + 6], radius=34, fill=(br, bg_c, bb, 42))
+        od.rounded_rectangle([bx0 - 5, by0 - 5, bx1 + 5, by1 + 5], radius=33, fill=(br, bg_c, bb, 30))
         od.rounded_rectangle(
             [bx0, by0, bx1, by1],
             radius=30,
-            fill=(8, 24, 18, 205),
-            outline=(br, bg_c, bb, 225),
-            width=2,
+            fill=(10, 22, 18, 195),
+            outline=(br, bg_c, bb, 185),
+            width=1,
         )
-        od.rounded_rectangle([bx0 + 2, by0 + 2, bx1 - 2, by1 - 2], radius=28, fill=(br, bg_c, bb, 36))
+        od.rounded_rectangle([bx0 + 1, by0 + 1, bx1 - 1, by1 - 1], radius=29, fill=(br, bg_c, bb, 22))
+        od.line([bx0 + 26, by0 + 1, bx1 - 26, by0 + 1], fill=(255, 255, 255, 38), width=1)
         dot_cx = bx0 + 28
         dot_cy = (by0 + by1) / 2.0
-        od.ellipse([dot_cx - 12, dot_cy - 12, dot_cx + 12, dot_cy + 12], fill=(br, bg_c, bb, 115))
+        od.ellipse([dot_cx - 11, dot_cy - 11, dot_cx + 11, dot_cy + 11], fill=(br, bg_c, bb, 105))
 
     canvas_prev = canvas
     canvas = Image.alpha_composite(canvas_prev, overlay)
@@ -2614,6 +2626,547 @@ def send_or_edit_card(
         _delete_msg(bot, chat_id, target_mid)
     _answer_cb(bot, call_id)
     return sent
+
+
+# ============================================================================
+# Telegram Bot API 10.2+ Rich Messages Engine (sendRichMessage / editMessageText)
+# ============================================================================
+
+_RICH_VALID_ALIGNS: frozenset[str] = frozenset({"left", "right", "center"})
+_RICH_IMG_TAG_RE = re.compile(r"<img\b[^>]*?/?>\s*", re.IGNORECASE)
+_RICH_HR_TAG_RE = re.compile(r"<hr\b[^>]*?/?>", re.IGNORECASE)
+_RICH_TABLE_RE = re.compile(r"<table\b[^>]*>(.*?)</table>", re.IGNORECASE | re.DOTALL)
+_RICH_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+_RICH_CELL_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
+_RICH_LEFTOVER_TAG_RE = re.compile(
+    r"</?(?:table|thead|tbody|tfoot|tr|td|th|hr|img)\b[^>]*>", re.IGNORECASE
+)
+_RICH_MULTI_NL_RE = re.compile(r"\n{3,}")
+
+_TG_RICH_TIMEOUT_SEC = 15
+_TG_RICH_SESSION_LOCK = threading.Lock()
+_TG_RICH_SESSION: Any = None
+
+
+def rich_divider() -> str:
+    """Возвращает нативный горизонтальный разделитель для Telegram Rich Message."""
+    return "<hr/>"
+
+
+def rich_kv_table(rows: Sequence[tuple[str, str]]) -> str:
+    """Строит компактную 2-колоночную таблицу ключ-значение (<table compact>) для Rich Message."""
+    if not rows:
+        return ""
+    tr_parts: list[str] = []
+    for row in rows:
+        if not row:
+            continue
+        label = "" if row[0] is None else str(row[0])
+        value = "" if (len(row) < 2 or row[1] is None) else str(row[1])
+        tr_parts.append(f'<tr><td align="left">{label}</td><td align="right">{value}</td></tr>')
+    if not tr_parts:
+        return ""
+    return "<table compact>" + "".join(tr_parts) + "</table>"
+
+
+def rich_data_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    alignments: Sequence[str] | None = None,
+    striped: bool = True,
+    bordered: bool = False,
+    compact: bool = True,
+) -> str:
+    """Строит структурированную таблицу данных с заголовком для Telegram Bot API 10.2+ Rich Message."""
+    if not rows:
+        return ""
+    attrs: list[str] = []
+    if striped:
+        attrs.append("striped")
+    if bordered:
+        attrs.append("bordered")
+    if compact:
+        attrs.append("compact")
+    open_tag = f"<table {' '.join(attrs)}>" if attrs else "<table>"
+
+    def _col_align(idx: int) -> str:
+        if alignments is not None and idx < len(alignments):
+            cand = str(alignments[idx] or "").strip().lower()
+            if cand in _RICH_VALID_ALIGNS:
+                return cand
+        return "left" if idx == 0 else "right"
+
+    tr_parts: list[str] = []
+    if headers:
+        hdr_cells: list[str] = []
+        for idx, h in enumerate(headers):
+            h_str = "" if h is None else str(h)
+            align = _col_align(idx)
+            if h_str:
+                hdr_cells.append(f'<td align="{align}"><b>{h_str}</b></td>')
+            else:
+                hdr_cells.append(f'<td align="{align}"></td>')
+        tr_parts.append("<tr>" + "".join(hdr_cells) + "</tr>")
+
+    for raw_row in rows:
+        row_cells: list[str] = []
+        for idx, cell in enumerate(raw_row):
+            c_str = "" if cell is None else str(cell)
+            align = _col_align(idx)
+            row_cells.append(f'<td align="{align}">{c_str}</td>')
+        tr_parts.append("<tr>" + "".join(row_cells) + "</tr>")
+
+    return open_tag + "".join(tr_parts) + "</table>"
+
+
+def _convert_rich_table_to_plain(match: re.Match[str]) -> str:
+    body = match.group(1) or ""
+    parsed_rows: list[list[str]] = []
+    for tr_m in _RICH_TR_RE.finditer(body):
+        tr_inner = tr_m.group(1) or ""
+        cells = [
+            _RICH_LEFTOVER_TAG_RE.sub("", c_m.group(1) or "").strip()
+            for c_m in _RICH_CELL_RE.finditer(tr_inner)
+        ]
+        if any(cells):
+            parsed_rows.append(cells)
+    if not parsed_rows:
+        return ""
+
+    max_cols = max(len(r) for r in parsed_rows)
+    lines: list[str] = []
+    if max_cols == 2:
+        for r in parsed_rows:
+            left = r[0] if len(r) > 0 else ""
+            right = r[1] if len(r) > 1 else ""
+            if left and right:
+                sep = " " if left.endswith(":") else ": "
+                lines.append(f"• {left}{sep}{right}")
+            elif left or right:
+                lines.append(f"• {left or right}")
+    else:
+        for r in parsed_rows:
+            non_empty = [c for c in r if c]
+            if non_empty:
+                lines.append(" · ".join(non_empty))
+
+    if not lines:
+        return ""
+    return "\n<blockquote>" + "\n".join(lines) + "</blockquote>\n"
+
+
+def rich_to_plain_html(rich_html: str) -> str:
+    """Конвертирует Rich Message HTML (<img>, <hr/>, <table>) в валидный legacy Telegram HTML (<= 4096)."""
+    if not rich_html:
+        return ""
+    text = str(rich_html)
+    text = _RICH_IMG_TAG_RE.sub("", text)
+    text = _RICH_TABLE_RE.sub(_convert_rich_table_to_plain, text)
+    text = _RICH_HR_TAG_RE.sub("\n", text)
+    text = _RICH_LEFTOVER_TAG_RE.sub("", text)
+    text = _RICH_MULTI_NL_RE.sub("\n\n", text).strip()
+    return truncate_tg_html(text, 4096)
+
+
+def _get_tg_rich_session() -> Any:
+    """Возвращает переиспользуемый пул requests.Session для Bot API 10.2+ без утечек сокетов."""
+    global _TG_RICH_SESSION
+    if _TG_RICH_SESSION is not None:
+        return _TG_RICH_SESSION
+    with _TG_RICH_SESSION_LOCK:
+        if _TG_RICH_SESSION is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _TG_RICH_SESSION = sess
+        return _TG_RICH_SESSION
+
+
+def _get_real_bot_token(bot: Any) -> str | None:
+    """Возвращает реальный Telegram Bot API токен или None для mock/dummy/test ботов."""
+    if bot is None:
+        return None
+    mod = getattr(type(bot), "__module__", "") or ""
+    if mod.startswith("unittest.mock"):
+        return None
+    token = getattr(bot, "token", None)
+    if not isinstance(token, str):
+        return None
+    tok = token.strip()
+    if not tok or ":" not in tok:
+        return None
+    low = tok.lower()
+    if any(marker in low for marker in ("dummy", "test", "fake", "mock")):
+        return None
+    bot_id_part, secret_part = tok.split(":", 1)
+    if not bot_id_part.isdigit() or not secret_part.strip():
+        return None
+    return tok
+
+
+def _serialize_reply_markup_dict(reply_markup: Any) -> dict[str, Any] | None:
+    """Сериализует InlineKeyboardMarkup в dict с сохранением Bot API 9.4+ style/icon/copy_text."""
+    if reply_markup is None:
+        return None
+    if isinstance(reply_markup, dict):
+        return reply_markup
+    if isinstance(reply_markup, str):
+        try:
+            parsed = json.loads(reply_markup)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+    rows = getattr(reply_markup, "keyboard", None)
+    if isinstance(rows, (list, tuple)):
+        kb: list[list[dict[str, Any]]] = []
+        for row in rows:
+            out_row: list[dict[str, Any]] = []
+            for btn in row:
+                to_dict_fn = getattr(btn, "to_dict", None)
+                if callable(to_dict_fn):
+                    d = to_dict_fn()
+                    if isinstance(d, dict):
+                        out_row.append(d)
+                        continue
+                item: dict[str, Any] = {"text": str(getattr(btn, "text", ""))}
+                cb = getattr(btn, "callback_data", None)
+                if isinstance(cb, str):
+                    item["callback_data"] = cb
+                url = getattr(btn, "url", None)
+                if isinstance(url, str):
+                    item["url"] = url
+                style = getattr(btn, "style", None)
+                if style in VALID_STYLES:
+                    item["style"] = style
+                icon_id = getattr(btn, "icon_custom_emoji_id", None)
+                if isinstance(icon_id, str) and icon_id:
+                    item["icon_custom_emoji_id"] = icon_id
+                copy_text = getattr(btn, "copy_text", None)
+                if isinstance(copy_text, dict):
+                    item["copy_text"] = dict(copy_text)
+                elif isinstance(copy_text, str):
+                    item["copy_text"] = {"text": copy_text}
+                out_row.append(item)
+            if out_row:
+                kb.append(out_row)
+        return {"inline_keyboard": kb}
+    to_json_fn = getattr(reply_markup, "to_json", None)
+    if callable(to_json_fn):
+        try:
+            parsed = json.loads(to_json_fn())
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+def _build_rich_message_payload(rich_html: str, photo_bytes: bytes | None) -> dict[str, Any]:
+    html_payload = str(rich_html or "")
+    if photo_bytes is not None:
+        if "tg://photo?id=banner" not in html_payload:
+            html_payload = '<img src="tg://photo?id=banner"/>\n' + html_payload
+        return {
+            "html": html_payload,
+            "media": [
+                {
+                    "id": "banner",
+                    "media": {"type": "photo", "media": "attach://banner_img"},
+                }
+            ],
+        }
+    return {"html": html_payload}
+
+
+def _parse_tg_message_result(result: Any, chat_id: int) -> Any:
+    if result is True or result is None:
+        return result
+    if isinstance(result, dict):
+        try:
+            import telebot.types as tb_types
+
+            de_json = getattr(tb_types.Message, "de_json", None)
+            if callable(de_json):
+                return de_json(result)
+        except Exception:
+            pass
+        return SimpleNamespace(
+            message_id=result.get("message_id"),
+            chat=SimpleNamespace(id=result.get("chat", {}).get("id", chat_id) if isinstance(result.get("chat"), dict) else chat_id),
+        )
+    return result
+
+
+def _post_tg_rich_method(
+    token: str,
+    method: str,
+    *,
+    chat_id: int,
+    rich_message: dict[str, Any],
+    message_id: int | None = None,
+    reply_markup: Any = None,
+    photo_bytes: bytes | None = None,
+) -> tuple[bool, Any, str]:
+    """Выполняет POST к Telegram Bot API 10.2+ (sendRichMessage / editMessageText) с timeout=15."""
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    session = _get_tg_rich_session()
+    markup_dict = _serialize_reply_markup_dict(reply_markup)
+
+    if photo_bytes is not None:
+        data: dict[str, str] = {
+            "chat_id": str(chat_id),
+            "rich_message": json.dumps(rich_message, ensure_ascii=False),
+        }
+        if message_id is not None:
+            data["message_id"] = str(message_id)
+        if markup_dict is not None:
+            data["reply_markup"] = json.dumps(markup_dict, ensure_ascii=False)
+        if photo_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            files = {"banner_img": ("banner.png", photo_bytes, "image/png")}
+        else:
+            files = {"banner_img": ("banner.jpg", photo_bytes, "image/jpeg")}
+        resp = session.post(url, data=data, files=files, timeout=_TG_RICH_TIMEOUT_SEC)
+    else:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "rich_message": rich_message,
+        }
+        if message_id is not None:
+            payload["message_id"] = message_id
+        if markup_dict is not None:
+            payload["reply_markup"] = markup_dict
+        resp = session.post(url, json=payload, timeout=_TG_RICH_TIMEOUT_SEC)
+
+    try:
+        body = resp.json()
+    except Exception:
+        return False, None, f"HTTP {getattr(resp, 'status_code', '?')}"
+    if not isinstance(body, dict):
+        return False, None, "invalid JSON response"
+    if body.get("ok") is True:
+        return True, body.get("result"), ""
+    return False, None, str(body.get("description") or f"HTTP {getattr(resp, 'status_code', '?')}")
+
+
+def _fallback_send_plain(
+    bot: Any,
+    chat_id: int,
+    plain_html: str,
+    *,
+    reply_markup: Any = None,
+    photo_bytes: bytes | None = None,
+) -> Any:
+    if photo_bytes is not None:
+        caption = truncate_tg_html(plain_html, _TG_CAPTION_LIMIT)
+        try:
+            sent = bot.send_photo(
+                chat_id,
+                photo_bytes,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+            _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
+            return sent
+        except Exception as exc:
+            if reply_markup is not None and _is_style_rejection(str(exc).lower()):
+                sent = bot.send_photo(
+                    chat_id,
+                    photo_bytes,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in str(exc).lower()),
+                )
+                _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "photo")
+                return sent
+            raise
+
+    text = truncate_tg_html(plain_html, 4096)
+
+    def _call_msg(rm: Any) -> Any:
+        try:
+            return bot.send_message(
+                chat_id,
+                text,
+                parse_mode="HTML",
+                reply_markup=rm,
+                disable_web_page_preview=True,
+            )
+        except TypeError:
+            return bot.send_message(
+                chat_id,
+                text,
+                parse_mode="HTML",
+                reply_markup=rm,
+            )
+
+    try:
+        sent = _call_msg(reply_markup)
+    except Exception as exc:
+        if reply_markup is not None and _is_style_rejection(str(exc).lower()):
+            sent = _call_msg(strip_markup_styles(reply_markup, strip_copy_text="copy_text" in str(exc).lower()))
+        else:
+            raise
+    _remember_msg_kind(chat_id, getattr(sent, "message_id", None), "text")
+    return sent
+
+
+def send_rich_card(
+    bot: Any,
+    chat_id: int,
+    rich_html: str,
+    *,
+    reply_markup: Any = None,
+    photo_bytes: bytes | None = None,
+    fallback_html: str | None = None,
+) -> Any:
+    """Отправляет Telegram Bot API 10.2+ Rich Message с авто-fallback на legacy photo/text."""
+    token = _get_real_bot_token(bot)
+    if token is not None:
+        rich_msg = _build_rich_message_payload(rich_html, photo_bytes)
+        try:
+            ok, result, err_desc = _post_tg_rich_method(
+                token,
+                "sendRichMessage",
+                chat_id=chat_id,
+                rich_message=rich_msg,
+                reply_markup=reply_markup,
+                photo_bytes=photo_bytes,
+            )
+            if not ok and reply_markup is not None and _is_style_rejection(err_desc.lower()):
+                ok, result, err_desc = _post_tg_rich_method(
+                    token,
+                    "sendRichMessage",
+                    chat_id=chat_id,
+                    rich_message=rich_msg,
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_desc.lower()),
+                    photo_bytes=photo_bytes,
+                )
+            if ok:
+                parsed = _parse_tg_message_result(result, chat_id)
+                _remember_msg_kind(chat_id, getattr(parsed, "message_id", None), "rich")
+                return parsed
+            log.debug(
+                "sendRichMessage fallback to legacy HTML: %s",
+                _redact_secrets(str(err_desc).replace(token, "***")),
+            )
+        except Exception as exc:
+            log.debug(
+                "sendRichMessage exception, falling back to legacy HTML: %s",
+                _redact_secrets(str(exc).replace(token, "***")),
+            )
+
+    plain = fallback_html if fallback_html is not None else rich_to_plain_html(rich_html)
+    return _fallback_send_plain(
+        bot,
+        chat_id,
+        plain,
+        reply_markup=reply_markup,
+        photo_bytes=photo_bytes,
+    )
+
+
+def edit_rich_card(
+    bot: Any,
+    chat_id: int,
+    message_id: int | None,
+    rich_html: str,
+    *,
+    reply_markup: Any = None,
+    photo_bytes: bytes | None = None,
+    fallback_html: str | None = None,
+) -> Any:
+    """Обновляет Rich Message на месте через editMessageText (Bot API 10.2+) с надёжным fallback."""
+    if message_id is None:
+        return send_rich_card(
+            bot,
+            chat_id,
+            rich_html,
+            reply_markup=reply_markup,
+            photo_bytes=photo_bytes,
+            fallback_html=fallback_html,
+        )
+
+    token = _get_real_bot_token(bot)
+    if token is not None:
+        rich_msg = _build_rich_message_payload(rich_html, photo_bytes)
+        try:
+            ok, result, err_desc = _post_tg_rich_method(
+                token,
+                "editMessageText",
+                chat_id=chat_id,
+                message_id=message_id,
+                rich_message=rich_msg,
+                reply_markup=reply_markup,
+                photo_bytes=photo_bytes,
+            )
+            err_low = err_desc.lower()
+            if not ok and "message is not modified" in err_low:
+                _remember_msg_kind(chat_id, message_id, "rich")
+                return True
+            if not ok and reply_markup is not None and _is_style_rejection(err_low):
+                ok, result, err_desc = _post_tg_rich_method(
+                    token,
+                    "editMessageText",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    rich_message=rich_msg,
+                    reply_markup=strip_markup_styles(reply_markup, strip_copy_text="copy_text" in err_low),
+                    photo_bytes=photo_bytes,
+                )
+                if not ok and "message is not modified" in err_desc.lower():
+                    _remember_msg_kind(chat_id, message_id, "rich")
+                    return True
+            if ok:
+                _remember_msg_kind(chat_id, message_id, "rich")
+                return _parse_tg_message_result(result, chat_id)
+            log.debug(
+                "editMessageText(rich) fallback: %s",
+                _redact_secrets(str(err_desc).replace(token, "***")),
+            )
+        except Exception as exc:
+            log.debug(
+                "editMessageText(rich) exception, falling back: %s",
+                _redact_secrets(str(exc).replace(token, "***")),
+            )
+
+    plain = fallback_html if fallback_html is not None else rich_to_plain_html(rich_html)
+    try:
+        if photo_bytes is not None:
+            return send_or_edit_card(
+                bot,
+                chat_id,
+                photo_bytes,
+                truncate_tg_html(plain, _TG_CAPTION_LIMIT),
+                reply_markup=reply_markup,
+                msg_id=message_id,
+                fallback_html=truncate_tg_html(plain, 4096),
+            )
+        return safe_edit_text(
+            bot,
+            chat_id,
+            truncate_tg_html(plain, 4096),
+            reply_markup=reply_markup,
+            msg_id=message_id,
+        )
+    except Exception as exc:
+        raw_exc = str(exc).replace(token, "***") if token else str(exc)
+        log.debug("edit_rich_card legacy edit fallback failed, sending fresh card: %s", _redact_secrets(raw_exc))
+        return send_rich_card(
+            bot,
+            chat_id,
+            rich_html,
+            reply_markup=reply_markup,
+            photo_bytes=photo_bytes,
+            fallback_html=fallback_html,
+        )
+
+
 # ============================================================================
 # Живой прогресс-индикатор для длительных операций (rate-limit-safe)
 # ============================================================================
@@ -2822,6 +3375,7 @@ _FSM_TTL_SEC = 600.0
 _SECRET_INLINE_RE = re.compile(
     r"""(?i)(session|sid|api[_-]?key|token|authorization|cookie)\s*[:=]\s*[^\s;,"']+"""
 )
+_BOT_URL_TOKEN_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]{8,}")
 _UUID_LIKE_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -2941,6 +3495,7 @@ def _redact_secrets(text: str) -> str:
         secret = (os.environ.get(env_key) or "").strip()
         if len(secret) >= 6 and secret in s:
             s = s.replace(secret, mask_secret(secret))
+    s = _BOT_URL_TOKEN_RE.sub("/bot***", s)
     s = _SECRET_INLINE_RE.sub(lambda m: f"{m.group(1)}=***", s)
     return s
 

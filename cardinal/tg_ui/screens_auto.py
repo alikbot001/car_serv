@@ -17,6 +17,9 @@ from cardinal.tg_ui.kit import (
     _safe_int,
     _short_cb_key,
     _trim_text,
+    rich_data_table,
+    rich_divider,
+    rich_kv_table,
 )
 
 log = logging.getLogger("starvell.tg_ui.auto")
@@ -29,15 +32,19 @@ class AutoScreensMixin:
         from telebot.types import InlineKeyboardMarkup
 
         arev = self._flag("auto_review_reply")
-        tpl_lines = []
+        tpl_rows = []
         for s in range(1, 6):
             val = self._review_tpl(s)
-            tpl_lines.append(f"{s}★: <code>{_esc(_trim_text(val, 80)) if val else '—'}</code>")
+            tpl_rows.append((f"{s}★", f"<code>{_esc(_trim_text(val, 64)) if val else '—'}</code>"))
 
+        status_kv = rich_kv_table([("Автоответ", "🟢" if arev else "🔴")])
+        tpl_kv = rich_kv_table(tpl_rows)
         text = (
-            "⭐ <b>Автоответ на отзывы</b>\n\n"
-            f"Статус: <b>{'ВКЛ' if arev else 'ВЫКЛ'}</b>\n\n"
-            + "\n".join(tpl_lines)
+            f"⭐ <b>Автоответ на отзывы</b>\n"
+            f"{rich_divider()}\n"
+            f"{status_kv}\n"
+            f"{rich_divider()}\n"
+            f"{tpl_kv}"
         )
         kb = InlineKeyboardMarkup(row_width=5)
         kb.row(_btn(f"{'🟢' if arev else '🔴'} Автоответ на отзывы", "sc:tg:arev"))
@@ -60,18 +67,32 @@ class AutoScreensMixin:
         chunk = rules[start : start + _RULES_PER_PAGE]
 
         if chunk:
-            rows = [
-                f"{start + i + 1}. <code>{_esc(r.get('trigger'))}</code> → {_esc(_trim_text(r.get('response') or '', 80))}"
+            rule_rows = [
+                (
+                    str(start + i + 1),
+                    f"<code>{_esc(_trim_text(r.get('trigger') or '', 28))}</code>",
+                    _esc(_trim_text(r.get("response") or "", 48)),
+                )
                 for i, r in enumerate(chunk)
             ]
-            body = "\n".join(rows)
+            body = rich_data_table(
+                ("№", "Фраза", "Ответ"),
+                rule_rows,
+                alignments=("left", "left", "right"),
+                striped=True,
+                bordered=False,
+                compact=True,
+            )
         else:
             body = "Правил пока нет. Формат добавления: <code>фраза = ответ</code>."
 
         page_suffix = f" · стр. {page + 1}/{pages}" if pages > 1 else ""
+        status_kv = rich_kv_table([("Автоответчик", "🟢" if aresp else "🔴")])
         text = (
             f"🤖 <b>Правила автоответчика ({total})</b>{page_suffix}\n"
-            f"Статус: <b>{'ВКЛ' if aresp else 'ВЫКЛ'}</b>\n\n"
+            f"{rich_divider()}\n"
+            f"{status_kv}\n"
+            f"{rich_divider()}\n"
             f"{body}"
         )
         kb = InlineKeyboardMarkup(row_width=3)
@@ -103,13 +124,13 @@ class AutoScreensMixin:
         nr = self._flag("notify_reviews")
         ne = self._flag("notify_errors")
 
-        text = (
-            "🔔 <b>Уведомления Telegram</b>\n\n"
-            f"💬 Сообщения: <b>{'ВКЛ' if nm else 'ВЫКЛ'}</b>\n"
-            f"🛒 Заказы: <b>{'ВКЛ' if no else 'ВЫКЛ'}</b>\n"
-            f"⭐ Отзывы: <b>{'ВКЛ' if nr else 'ВЫКЛ'}</b>\n"
-            f"⚠️ Ошибки: <b>{'ВКЛ' if ne else 'ВЫКЛ'}</b>"
-        )
+        ntf_kv = rich_kv_table([
+            ("💬 Сообщения", "🟢" if nm else "🔴"),
+            ("🛒 Заказы", "🟢" if no else "🔴"),
+            ("⭐ Отзывы", "🟢" if nr else "🔴"),
+            ("⚠️ Ошибки", "🟢" if ne else "🔴"),
+        ])
+        text = f"🔔 <b>Уведомления Telegram</b>\n{rich_divider()}\n{ntf_kv}"
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn(f"{'🟢' if nm else '🔴'} Сообщения", "sc:tg:nm"),
@@ -144,21 +165,21 @@ class AutoScreensMixin:
         chunk = entries[start : start + _BL_PER_PAGE]
 
         if chunk:
-            rows = []
+            bl_rows: list[tuple[str, str]] = []
             for local_i, e in enumerate(chunk):
                 uname = str(e.get("username") or "")
                 bid = str(e.get("buyer_id") or "")
                 label = uname or bid or f"#{start + local_i + 1}"
                 raw_reason = str(e.get("reason") or "").strip()
                 reason = {"tg_chat": "Из чата", "tg_order": "Из заказа"}.get(raw_reason, raw_reason)
-                r_part = f" — {_esc(_trim_text(reason, 44))}" if reason else ""
-                rows.append(f"• <code>{_esc(label)}</code>{r_part}")
-            body = "\n".join(rows)
+                r_val = _esc(_trim_text(reason, 36)) if reason else "—"
+                bl_rows.append((f"<code>{_esc(label)}</code>", r_val))
+            body = rich_kv_table(bl_rows)
         else:
             body = "Чёрный список пуст."
 
         page_suffix = f" · стр. {page + 1}/{pages}" if pages > 1 else ""
-        text = f"🚫 <b>Чёрный список ({total})</b>{page_suffix}\n\n{body}"
+        text = f"🚫 <b>Чёрный список ({total})</b>{page_suffix}\n{rich_divider()}\n{body}"
         kb = InlineKeyboardMarkup(row_width=2)
         for local_i, e in enumerate(chunk):
             raw_id = str(e.get("buyer_id") or e.get("username") or (start + local_i))

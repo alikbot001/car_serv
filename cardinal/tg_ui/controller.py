@@ -1,4 +1,4 @@
-"""Минималистичная Telegram-панель управления Starvell Cardinal v3.1.0.
+"""Минималистичная Telegram-панель управления Starvell Cardinal v3.3.0.
 
 Оркестратор StarvellTGControl (alias StarvellTelegramUI) объединяет 6 изолированных
 экранных миксинов, центральный отказоустойчивый диспетчер callback-запросов,
@@ -55,11 +55,15 @@ from cardinal.tg_ui.kit import (
     _truncate_html,
     _url_btn,
     edit_progress_status,
+    edit_rich_card,
+    is_photo_message,
     make_button,
     period_cutoffs,
     render_dashboard_card,
+    rich_to_plain_html,
     safe_edit_text,
     send_or_edit_card,
+    send_rich_card,
     strip_markup_styles,
     truncate_tg_html,
 )
@@ -294,6 +298,15 @@ class StarvellTGControl(
     def _safe_send(self, chat_id: int, text: str, reply_markup: Any = None) -> Any:
         if self._is_headless():
             return None
+        if "<table" in text or "<hr/>" in text:
+            return send_rich_card(
+                self.bot,
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                photo_bytes=None,
+                fallback_html=_truncate_html(rich_to_plain_html(text), 4096),
+            )
         safe_text = _truncate_html(text, 4096)
         try:
             return self.bot.send_message(chat_id, safe_text, reply_markup=reply_markup, parse_mode="HTML")
@@ -338,6 +351,18 @@ class StarvellTGControl(
     ) -> None:
         if self._is_headless():
             return
+        if "<table" in text or "<hr/>" in text:
+            self._deliver_rich_card(
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                photo_bytes=None,
+                fallback_html=_truncate_html(rich_to_plain_html(text), 4096),
+                msg=msg,
+                msg_id=message_id,
+                call_id=call_id,
+            )
+            return
         safe_text = _truncate_html(text, 4096)
         safe_edit_text(
             self.bot,
@@ -347,6 +372,58 @@ class StarvellTGControl(
             msg=msg,
             msg_id=message_id,
             call_id=call_id,
+        )
+
+    def _deliver_rich_card(
+        self,
+        chat_id: int,
+        rich_html: str,
+        reply_markup: Any = None,
+        *,
+        photo_bytes: bytes | None = None,
+        fallback_html: str | None = None,
+        msg: Any = None,
+        msg_id: int | None = None,
+        call_id: str | None = None,
+    ) -> Any:
+        if self._is_headless():
+            return None
+        if call_id:
+            self._safe_answer(call_id)
+        target_mid = msg_id if msg_id is not None else getattr(msg, "message_id", None)
+        if msg is not None and target_mid is not None:
+            starvell_ui_kit._remember_msg_kind(
+                chat_id,
+                target_mid,
+                "photo" if is_photo_message(msg) else "text",
+            )
+        effective_photo = (
+            photo_bytes
+            if (photo_bytes is not None and callable(getattr(self.bot, "send_photo", None)))
+            else None
+        )
+        plain_fallback = (
+            _truncate_html(fallback_html, 4096)
+            if fallback_html is not None
+            else _truncate_html(rich_to_plain_html(rich_html), 4096)
+        )
+        if target_mid is not None:
+            return edit_rich_card(
+                self.bot,
+                chat_id,
+                target_mid,
+                rich_html,
+                reply_markup=reply_markup,
+                photo_bytes=effective_photo,
+                fallback_html=plain_fallback,
+            )
+        return send_rich_card(
+            self.bot,
+            chat_id,
+            rich_html,
+            reply_markup=reply_markup,
+            photo_bytes=effective_photo,
+            fallback_html=plain_fallback,
         )
 
     def _cancel_kb(self, target_screen: str) -> Any:
@@ -456,8 +533,8 @@ class StarvellTGControl(
         )
         kb = InlineKeyboardMarkup(row_width=3)
         kb.row(
-            _btn("💬 Ответить", f"sc:cr:{sid}", style="primary"),
-            _btn("📜 История", f"sc:ch:{sid}"),
+            _btn("💬 Ответ", f"sc:cr:{sid}", style="primary"),
+            _btn("📜 Чат", f"sc:ch:{sid}"),
             _btn("🚫 ЧС", f"sc:bl:c:{sid}", style="danger"),
         )
 

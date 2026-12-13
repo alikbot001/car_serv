@@ -21,8 +21,10 @@ from cardinal.tg_ui.kit import (
     _truncate_html,
     period_cutoffs,
     render_dashboard_card,
-    safe_edit_text,
-    send_or_edit_card,
+    rich_data_table,
+    rich_divider,
+    rich_kv_table,
+    rich_to_plain_html,
 )
 
 log = logging.getLogger("starvell.tg_ui.main")
@@ -63,6 +65,7 @@ def _format_hold_schedule_block(
     *,
     max_items: int = HOLD_SCHEDULE_MAX_DISPLAY,
     now_wall_ts: float | None = None,
+    rich: bool = False,
 ) -> str:
     """Собирает HTML-блок расписания разморозки холда для /profile (пустая строка, если блок не нужен)."""
     schedule = summary.get("hold_schedule")
@@ -76,38 +79,48 @@ def _format_hold_schedule_block(
             held_val = int(held_raw)
         except (TypeError, ValueError):
             held_val = None
-
     if held_val is not None and held_val <= 0:
         return ""
 
     available = bool(schedule.get("available", False))
     raw_items = schedule.get("items")
     items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
-
     if held_val is None and (not available or not items):
         return ""
 
+    sep = f"\n{rich_divider()}\n" if rich else "\n\n"
     if not available:
         source = str(schedule.get("source") or "").strip().lower()
         if source == "unavailable":
-            return "\n\n⏳ <i>Расписание холда доступно при подключённой веб-сессии</i>"
+            return f"{sep}⏳ <i>Расписание холда доступно при подключённой веб-сессии</i>"
         if source == "auth_expired":
-            return "\n\n⏳ <i>Расписание холда недоступно: обновите веб-куки Starvell</i>"
-        return "\n\n⏳ <i>Расписание холда временно недоступно</i>"
-
+            return f"{sep}⏳ <i>Расписание холда недоступно: обновите веб-куки Starvell</i>"
+        return f"{sep}⏳ <i>Расписание холда временно недоступно</i>"
     if not items:
-        return "\n\n⏳ <i>Разморозка холда: активные транзакции не найдены</i>"
+        return f"{sep}⏳ <i>Разморозка холда: активные транзакции не найдены</i>"
 
-    limit = max(1, int(max_items))
-    shown = items[:limit]
+    shown = items[: max(1, int(max_items))]
     base_wall = float(now_wall_ts) if now_wall_ts is not None else time.time()
-    offset_sec = float(schedule.get("clock_offset_sec") or 0.0)
-    effective_now = base_wall + offset_sec
+    effective_now = base_wall + float(schedule.get("clock_offset_sec") or 0.0)
+
+    if rich:
+        table_rows: list[tuple[str, str, str]] = []
+        for item in shown:
+            amt_str = f"<b>{kopeks_to_rub(int(item.get('amount_kopeks') or 0)):.2f} ₽</b>"
+            rel_ts = float(item.get("release_ts") or 0.0)
+            rem_sec = max(0, int(rel_ts - effective_now))
+            table_rows.append((amt_str, _format_hold_release_dt(rel_ts) or "—", _esc(_format_hold_countdown(rem_sec))))
+        tbl = rich_data_table(("Сумма", "Дата", "Через"), table_rows, alignments=("left", "right", "right"))
+        tail = ""
+        if len(items) > len(shown):
+            rest = items[len(shown):]
+            rest_k = sum(int(i.get("amount_kopeks") or 0) for i in rest)
+            tail = f"\n<i>… и ещё {len(rest)} на <b>{kopeks_to_rub(rest_k):.2f} ₽</b></i>"
+        return f"{sep}⏳ <b>Разморозка холда</b>\n{tbl}{tail}"
 
     lines: list[str] = []
     for item in shown:
-        amt_k = int(item.get("amount_kopeks") or 0)
-        amount_str = f"{kopeks_to_rub(amt_k):.2f} ₽"
+        amount_str = f"{kopeks_to_rub(int(item.get('amount_kopeks') or 0)):.2f} ₽"
         rel_ts = float(item.get("release_ts") or 0.0)
         rem_sec = max(0, int(rel_ts - effective_now))
         countdown_esc = _esc(_format_hold_countdown(rem_sec))
@@ -118,17 +131,12 @@ def _format_hold_schedule_block(
             lines.append(f"• <b>{amount_str}</b> — {dt_str} (через {countdown_esc}){id_part}")
         else:
             lines.append(f"• <b>{amount_str}</b> (через {countdown_esc}){id_part}")
-
     if len(items) > len(shown):
         rest = items[len(shown):]
-        rest_count = len(rest)
         rest_kopeks = sum(int(i.get("amount_kopeks") or 0) for i in rest)
-        lines.append(f"… и ещё {rest_count} на <b>{kopeks_to_rub(rest_kopeks):.2f} ₽</b>")
-
+        lines.append(f"… и ещё {len(rest)} на <b>{kopeks_to_rub(rest_kopeks):.2f} ₽</b>")
     tag_open = "<blockquote expandable>" if len(lines) >= 3 else "<blockquote>"
-    body = "\n".join(lines)
-    return f"\n\n⏳ <b>Разморозка холда</b>\n{tag_open}{body}</blockquote>"
-
+    return f"\n\n⏳ <b>Разморозка холда</b>\n{tag_open}" + "\n".join(lines) + "</blockquote>"
 
 def _collect_system_metrics(cardinal: Any) -> dict[str, Any]:
     """Собирает системные метрики процесса средствами стандартной библиотеки."""
@@ -243,11 +251,24 @@ class MainScreensMixin:
         except Exception:
             bal_str = "—"
 
+        kv_acc = rich_kv_table([
+            ("👤 Аккаунт", f"<code>{_esc(self.cardinal.username)}</code>"),
+            ("💰 Баланс", f"<b>{_esc(bal_str)}</b>"),
+            ("🔌 Подключение", f"{api_ok} · Сайт {web_ok}"),
+            ("🧩 Плагины", f"<b>{active_cnt}/{total_cnt}</b>"),
+        ])
+        kv_mod = rich_kv_table([
+            ("Онлайн", eo),
+            ("Поднятие", ab),
+            ("Приветствие", ar),
+            ("Отзывы", arev),
+        ])
         text = (
-            f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b> · <code>{_esc(self.cardinal.username)}</code>\n"
-            f"💰 Баланс: <b>{_esc(bal_str)}</b>\n"
-            f"🔌 Подключение: {api_ok} · Сайт: {web_ok} · Плагины: {active_cnt}/{total_cnt}\n"
-            f"{eo} Онлайн · {ab} Поднятие · {ar} Приветствие · {arev} Отзывы"
+            f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b>\n"
+            f"{rich_divider()}\n"
+            f"{kv_acc}\n"
+            f"{rich_divider()}\n"
+            f"{kv_mod}"
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
@@ -366,8 +387,33 @@ class MainScreensMixin:
             footer_text=f"Starvell Cardinal v{STARVELL_VERSION} · {time.strftime('%H:%M:%S')}",
             bg_theme="cardinal",
         )
-        caption_html = f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b> · <code>{_esc(self.cardinal.username)}</code>"
-        return png_bytes, caption_html, kb, fallback_text
+        sales_tbl = rich_data_table(
+            ("", "Сегодня", "7 дней"),
+            (
+                ("📦 Заказы", f"<b>{today_orders}</b>", f"<b>{week_orders}</b>"),
+                ("💰 Выручка", f"<b>{_fmt_price_rub(today_rev)}</b>", f"<b>{_fmt_price_rub(week_rev)}</b>"),
+                ("📦 Лоты", f"<b>{active_lots}</b>", f"из {total_lots}"),
+                ("💬 Чаты", f"<b>{chats_cnt}</b>", f"{unread_cnt} нов."),
+            ),
+            alignments=("left", "right", "right"),
+            striped=True,
+            bordered=False,
+            compact=True,
+        )
+        acc_kv = rich_kv_table([
+            ("Профиль", f"<code>{_esc(getattr(self.cardinal, 'username', '') or '—')}</code>"),
+            ("Баланс", f"<b>{_esc(bal_str)}</b>"),
+            ("Подключение", f"{'🟢' if has_api else '🔴'} · Сайт {'🟢' if has_web else '🔴'}"),
+            ("Плагины", f"<b>{active_plg}/{total_plg}</b>"),
+        ])
+        caption_html = (
+            f"🌟 <b>Starvell Cardinal v{_esc(STARVELL_VERSION)}</b>\n"
+            f"{rich_divider()}\n"
+            f"📊 <b>Обзор продаж</b>\n{sales_tbl}\n"
+            f"{rich_divider()}\n"
+            f"👤 <b>Аккаунт Starvell</b>\n{acc_kv}"
+        )
+        return png_bytes, caption_html, kb, rich_to_plain_html(fallback_text)
 
     def _send_main_card(
         self,
@@ -381,16 +427,15 @@ class MainScreensMixin:
         if self._is_headless():
             return
         png_bytes, caption_html, kb, fallback_text = self.main_card_and_kb(refresh=refresh)
-        send_or_edit_card(
-            self.bot,
+        self._deliver_rich_card(
             chat_id,
-            png_bytes,
-            _truncate_html(caption_html, 1024),
+            caption_html,
             reply_markup=kb,
+            photo_bytes=png_bytes,
+            fallback_html=fallback_text,
             msg=msg,
             msg_id=msg_id,
             call_id=call_id,
-            fallback_html=_truncate_html(fallback_text, 4096),
         )
 
     def _send_section_card(
@@ -424,29 +469,16 @@ class MainScreensMixin:
                 log.debug("render_section_banner(%s) err: %s", bg_theme, exc)
                 png_bytes = None
 
-        if png_bytes is None:
-            safe_edit_text(
-                self.bot,
-                chat_id,
-                _truncate_html(text, 4096),
-                reply_markup=kb,
-                msg=msg,
-                msg_id=msg_id,
-                call_id=call_id,
-            )
-            return
-
-        send_or_edit_card(
-            self.bot,
+        plain_text = _truncate_html(rich_to_plain_html(text), 4096)
+        self._deliver_rich_card(
             chat_id,
-            png_bytes,
             text,
             reply_markup=kb,
+            photo_bytes=png_bytes,
+            fallback_html=plain_text,
             msg=msg,
             msg_id=msg_id,
             call_id=call_id,
-            fallback_html=_truncate_html(text, 4096),
-            overflow_mode=overflow_mode,
         )
 
     def _collect_profile_summary(self, refresh: bool = False) -> dict[str, Any]:
@@ -549,19 +581,21 @@ class MainScreensMixin:
         rate = summary.get("usdt_rub_rate")
         rate_str = f"{_esc(str(rate))} ₽" if rate is not None else "—"
 
-        base_caption = (
-            "👤 <b>Профиль Starvell</b>\n\n"
-            f"<blockquote>• Аккаунт: <code>{username_esc}</code>\n"
-            f"• Отзывы: {reviews_line}\n"
-            f"• Заказов выполнено: <b>{completed_str}</b>\n"
-            f"• Баланс: <b>{rub_str}</b> · Холд: <b>{held_str}</b>\n"
-            f"• К выводу: <b>{withdrawable_str}</b> · USDT/RUB: <b>{rate_str}</b></blockquote>"
-        )
+        profile_kv = rich_kv_table([
+            ("Аккаунт", f"<code>{username_esc}</code>"),
+            ("Отзывы", reviews_line),
+            ("Заказы", f"<b>{completed_str}</b>"),
+            ("Баланс", f"<b>{rub_str}</b>"),
+            ("Холд", f"<b>{held_str}</b>"),
+            ("К выводу", f"<b>{withdrawable_str}</b>"),
+            ("USDT/RUB", f"<b>{rate_str}</b>"),
+        ])
+        base_caption = f"👤 <b>Профиль Starvell</b>\n{rich_divider()}\n{profile_kv}"
 
         caption = base_caption
         fitted = False
         for k in range(HOLD_SCHEDULE_MAX_DISPLAY, 0, -1):
-            block = _format_hold_schedule_block(summary, max_items=k)
+            block = _format_hold_schedule_block(summary, max_items=k, rich=True)
             if not block:
                 caption = base_caption
                 fitted = True
@@ -656,44 +690,34 @@ class MainScreensMixin:
                     log.debug("profile fallback render_section_banner err: %s", exc)
                     photo_bytes = None
 
-        if photo_bytes is None:
-            safe_edit_text(
-                self.bot,
-                chat_id,
-                _truncate_html(caption_html, 4096),
-                reply_markup=kb,
-                msg=msg,
-                msg_id=msg_id,
-                call_id=call_id,
-            )
-            return
-
-        send_or_edit_card(
-            self.bot,
+        self._deliver_rich_card(
             chat_id,
-            photo_bytes,
-            _truncate_html(caption_html, 1024),
+            caption_html,
             reply_markup=kb,
+            photo_bytes=photo_bytes,
+            fallback_html=_truncate_html(rich_to_plain_html(caption_html), 4096),
             msg=msg,
             msg_id=msg_id,
             call_id=call_id,
-            fallback_html=_truncate_html(caption_html, 4096),
         )
 
     def help_text_and_kb(self) -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
 
+        sections_kv = rich_kv_table([
+            ("📦 Лоты", "просмотр, вкл/выкл и поднятие"),
+            ("🛒 Заказы и 💬 Чаты", "статистика, переписка, возвраты"),
+            ("🤖 Автоматизация", "онлайн, поднятие, автоответ, отзывы"),
+            ("🧩 Плагины", "загрузка, вкл/выкл и удаление"),
+            ("⚙️ Настройки", "модули, уведомления, блок-лист"),
+        ])
         lines = [
             f"❓ <b>Справка · Starvell Cardinal v{_esc(STARVELL_VERSION)}</b>",
-            "",
-            "<b>Основные разделы панели:</b>",
-            "• <b>📦 Лоты</b> — просмотр ваших объявлений на Starvell, быстрое включение/отключение и поднятие в поиске.",
-            "• <b>🛒 Заказы и 💬 Чаты</b> — статистика продаж, переписка с покупателями, подтверждение выдачи, возвраты и ответы прямо на уведомления.",
-            "• <b>🤖 Автоматизация</b> — постоянный онлайн, автоматическое поднятие лотов по расписанию, приветствие, автоответчик по фразам, ответы на отзывы, автовосстановление и автоотключение лотов.",
-            "• <b>🧩 Плагины</b> — загрузка новых плагинов через чат, просмотр описания и команд, включение, отключение и безопасное удаление.",
-            "• <b>⚙️ Настройки</b> — переключение всех модулей, уведомлений, чёрного списка покупателей, дополнительные параметры подключения и перезапуск.",
-            "",
-            "<b>Подключённые плагины:</b>",
+            rich_divider(),
+            "<b>Основные разделы панели</b>",
+            sections_kv,
+            rich_divider(),
+            "<b>Подключённые плагины</b>",
         ]
 
         plugin_entries: list[str] = []
@@ -735,9 +759,15 @@ class MainScreensMixin:
         else:
             lines.append("Активных плагинов пока нет. Установить их можно в разделе «🧩 Плагины».")
 
-        lines.append("")
+        lines.append(rich_divider())
         lines.append(
-            "<b>Команды:</b> <code>/menu</code> — меню · <code>/profile</code> — профиль · <code>/help</code> — справка · <code>/restart</code> — перезапуск · <code>/cancel</code> — отменить ввод"
+            rich_kv_table([
+                ("<code>/menu</code>", "главное меню"),
+                ("<code>/profile</code>", "профиль и баланс"),
+                ("<code>/help</code>", "справка по разделам"),
+                ("<code>/restart</code>", "перезапуск бота"),
+                ("<code>/cancel</code>", "отменить ввод"),
+            ])
         )
 
         kb = InlineKeyboardMarkup(row_width=1)

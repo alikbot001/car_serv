@@ -16,6 +16,8 @@ from cardinal.tg_ui.kit import (
     _fmt_price_rub,
     _short_cb_key,
     _trim_text,
+    rich_data_table,
+    rich_divider,
     safe_edit_text,
 )
 
@@ -54,7 +56,7 @@ class LotsScreensMixin:
         start = page * _OFFERS_PER_PAGE
         chunk = offers[start : start + _OFFERS_PER_PAGE]
 
-        item_lines: list[str] = []
+        table_rows: list[tuple[str, str, str]] = []
         kb = InlineKeyboardMarkup(row_width=2)
 
         for local_i, o in enumerate(chunk):
@@ -68,7 +70,8 @@ class LotsScreensMixin:
             title_esc = _esc(raw_title or f"Лот #{global_idx + 1}")
             price_str = _fmt_price_rub(o)
             avail = o.get("availability")
-            item_lines.append(f"{st} <b>{price_str}</b> (ост. {_esc(avail)}) — {title_esc}")
+            avail_str = "—" if avail is None else _esc(avail)
+            table_rows.append((f"{st} {title_esc}", f"<b>{price_str}</b>", avail_str))
             btn_label = f"{st} {_trim_text(raw_title, 26) or f'Лот #{global_idx + 1}'}"
             pid = str(o.get("publicId") or "")
             if pid:
@@ -81,13 +84,18 @@ class LotsScreensMixin:
             kb.add(_btn(btn_label, cb))
 
         header = f"📦 <b>Лоты Starvell ({total})</b> · стр. {page + 1}/{pages}"
-        if not item_lines:
+        if not table_rows:
             body = "Лотов не найдено. Проверьте подключение аккаунта в разделе «Настройки»."
-        elif len(item_lines) > 6:
-            body = "<blockquote expandable>" + "\n".join(item_lines) + "</blockquote>"
         else:
-            body = "\n".join(item_lines)
-        text = f"{header}\n\n{body}"
+            body = rich_data_table(
+                ("Лот", "Цена", "Ост."),
+                table_rows,
+                alignments=("left", "right", "right"),
+                striped=True,
+                bordered=False,
+                compact=True,
+            )
+        text = f"{header}\n{rich_divider()}\n{body}"
 
         if pages > 1:
             nav_btns = []
@@ -113,22 +121,27 @@ class LotsScreensMixin:
         if not records:
             body = "Данные ещё не собраны. Комиссии определяются автоматически при публикации лотов."
         else:
-            rows = [
+            fee_rows = [
                 (
-                    f"• Кат. <code>{r.category_id}</code>: "
-                    f"наценка <b>{r.buyer_markup_pct:.2f}%</b> "
-                    f"(комиссия {r.seller_fee_pct:.2f}%, проб: {r.samples_count})"
+                    f"<code>{r.category_id}</code>",
+                    f"<b>{r.buyer_markup_pct:.2f}%</b>",
+                    f"{r.seller_fee_pct:.2f}%",
+                    str(r.samples_count),
                 )
                 for r in records
             ]
-            if len(rows) > 6:
-                body = "<blockquote expandable>" + "\n".join(rows) + "</blockquote>"
-            else:
-                body = "\n".join(rows)
+            body = rich_data_table(
+                ("Кат.", "Наценка", "Комиссия", "Проб"),
+                fee_rows,
+                alignments=("left", "right", "right", "right"),
+                striped=True,
+                bordered=False,
+                compact=True,
+            )
 
         kb = InlineKeyboardMarkup(row_width=1)
         kb.add(_btn("⬅️ Назад", "sc:tech"))
-        return f"{header}\n\n{body}", kb
+        return f"{header}\n{rich_divider()}\n{body}", kb
 
     def do_bump(self, progress: ProgressAnimator | None = None) -> str:
         """Поднимает активные лоты через официальный SellerAPI.bump(game_id, sorted_unique_cids)."""
