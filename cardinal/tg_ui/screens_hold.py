@@ -214,10 +214,13 @@ def _format_hold_schedule_block(
             f"Ближайшая: <b>{nearest_amt} ₽</b>{nearest_dt_part} (через {_esc(nearest_cd)})",
             f"Всё разморозится: {latest_val}",
         ]
+        total_kopeks = sum(int(i.get("amount_kopeks") or 0) for i in items)
         if len(items) > 1:
-            total_kopeks = sum(int(i.get("amount_kopeks") or 0) for i in items)
             total_rub = kopeks_to_rub(total_kopeks)
             summary_lines.append(f"Всего: <b>{len(items)} шт.</b> на <b>{total_rub:.2f} ₽</b>")
+        if held_val is not None and held_val - total_kopeks >= 1:
+            diff_rub = kopeks_to_rub(held_val - total_kopeks)
+            summary_lines.append(f"Без таймера / в обработке: <b>{diff_rub:.2f} ₽</b>")
         return f"{sep}⏳ <b>Разморозка холда</b>\n" + "\n".join(summary_lines)
 
     lines: list[str] = []

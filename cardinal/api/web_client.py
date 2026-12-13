@@ -1432,8 +1432,34 @@ class StarvellWeb:
             )
         return user
 
-    def get_wallet_holds(self) -> dict[str, Any]:
-        """Загружает GET /wallet и возвращает распарсенное расписание разморозки холда.
+    def _fetch_ledger_transactions_page(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Загружает страницу транзакций кошелька через POST /api/ledger/transactions/list."""
+        payload: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
+        if cursor:
+            payload["cursor"] = str(cursor)
+        resp = self._http_post(f"{API_URL}/ledger/transactions/list", json=payload)
+        if getattr(resp, "status_code", 0) != 200:
+            raise StarvellWebError(
+                f"HTTP {getattr(resp, 'status_code', 0)} при загрузке транзакций кошелька",
+                status=int(getattr(resp, "status_code", 0) or 0),
+                code=StarvellErrorCode.TRANSIENT,
+            )
+        data = resp.json()
+        if not isinstance(data, dict):
+            return [], None
+        raw_items = data.get("items")
+        items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+        raw_next = data.get("nextCursor")
+        next_cursor = str(raw_next).strip() if isinstance(raw_next, str) and raw_next.strip() else None
+        return items, next_cursor
+
+    def get_wallet_holds(self, *, max_pages: int = 15) -> dict[str, Any]:
+        """Загружает GET /wallet + догружает все страницы через /api/ledger/transactions/list.
 
         Raises:
             StarvellWebError(code=AUTH_EXPIRED, status=401): при редиректе на /login, HTTP 401/403
@@ -1460,7 +1486,100 @@ class StarvellWeb:
                 status=200,
                 code=StarvellErrorCode.TRANSIENT,
             )
-        return parse_wallet_holds(pp)
+
+        raw_tx = pp.get("transactions")
+        if not isinstance(raw_tx, dict):
+            return parse_wallet_holds(pp)
+
+        raw_first = raw_tx.get("items")
+        next_cursor = raw_tx.get("nextCursor")
+        if not isinstance(raw_first, list) or not isinstance(next_cursor, str) or not next_cursor.strip():
+            return parse_wallet_holds(pp)
+
+        # Определяем server_now_ts для отсечки слишком старых страниц (> 7 суток без активных холдов)
+        srv_now = time.time()
+        raw_srv = pp.get("serverTimeNow")
+        if isinstance(raw_srv, (int, float)) and not isinstance(raw_srv, bool):
+            fval = float(raw_srv)
+            if math.isfinite(fval) and fval > 0:
+                srv_now = fval / 1000.0 if fval > 1e11 else (fval if fval > 1e9 else srv_now)
+        cutoff_ts = srv_now - 3 * 86400.0
+        expected_hold_k = 0
+        user_obj = pp.get("user")
+        if isinstance(user_obj, dict):
+            bal_obj = user_obj.get("balance")
+            if isinstance(bal_obj, dict):
+                raw_hk = bal_obj.get("holdedRubBalance")
+                if isinstance(raw_hk, (int, float)) and not isinstance(raw_hk, bool) and raw_hk > 0:
+                    expected_hold_k = int(raw_hk)
+
+        def _active_hold_amt(tx: dict[str, Any]) -> int:
+            if str(tx.get("direction") or "").upper() != "INCOME":
+                return 0
+            if str(tx.get("status") or "").upper() != "COMPLETED":
+                return 0
+            rel = _parse_iso_ts_float(tx.get("fundsReleaseAt"))
+            if rel is None or rel <= srv_now:
+                return 0
+            raw_a = tx.get("amount")
+            if isinstance(raw_a, (int, float)) and not isinstance(raw_a, bool) and raw_a > 0:
+                return int(raw_a)
+            return 0
+
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        found_hold_k = 0
+        for it in raw_first:
+            if not isinstance(it, dict):
+                continue
+            tid = str(it.get("id") or "").strip()
+            if tid:
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+            merged.append(it)
+            found_hold_k += _active_hold_amt(it)
+
+        seen_cursors: set[str] = set()
+        cur: str | None = next_cursor.strip()
+        pages_left = max(0, min(25, int(max_pages)))
+        while cur and pages_left > 0 and cur not in seen_cursors:
+            if expected_hold_k > 0 and found_hold_k >= expected_hold_k:
+                break
+            seen_cursors.add(cur)
+            pages_left -= 1
+            try:
+                page_items, next_cur = self._fetch_ledger_transactions_page(cursor=cur, limit=50)
+            except Exception as exc:
+                log.debug("get_wallet_holds cursor pagination fallback: %s", exc)
+                break
+            if not page_items:
+                break
+            page_has_active_hold = False
+            oldest_created: float | None = None
+            for it in page_items:
+                tid = str(it.get("id") or "").strip()
+                if tid:
+                    if tid in seen_ids:
+                        continue
+                    seen_ids.add(tid)
+                merged.append(it)
+                amt_k = _active_hold_amt(it)
+                if amt_k > 0:
+                    page_has_active_hold = True
+                    found_hold_k += amt_k
+                cr_ts = _parse_iso_ts_float(it.get("createdAt"))
+                if cr_ts is not None and (oldest_created is None or cr_ts < oldest_created):
+                    oldest_created = cr_ts
+            cur = next_cur
+            if expected_hold_k > 0 and found_hold_k >= expected_hold_k:
+                break
+            if not page_has_active_hold and oldest_created is not None and oldest_created < cutoff_ts:
+                break
+
+        merged_pp = dict(pp)
+        merged_pp["transactions"] = {"items": merged}
+        return parse_wallet_holds(merged_pp)
 
     def get_avatar_url(self, user: dict[str, Any] | None = None) -> str:
         profile = user if isinstance(user, dict) else self.me()
