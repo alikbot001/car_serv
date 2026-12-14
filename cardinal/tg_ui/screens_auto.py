@@ -44,12 +44,14 @@ class AutoScreensMixin:
             f"{rich_divider()}\n"
             f"{status_kv}\n"
             f"{rich_divider()}\n"
-            f"{tpl_kv}"
+            f"{tpl_kv}\n"
+            f"<i>Подстановки: <code>{{username}}</code> — ник покупателя, <code>{{order_id}}</code> — номер заказа, <code>{{rating}}</code> — оценка (1–5).</i>\n"
+            f"<i>Нажми на оценку (1★–5★), чтобы задать или изменить текст ответа.</i>"
         )
         kb = InlineKeyboardMarkup(row_width=5)
         kb.row(_btn(f"{'🟢' if arev else '🔴'} Автоответ на отзывы", "sc:tg:arev"))
         kb.row(*[_btn(f"{s}★", f"sc:rev:e:{s}") for s in range(1, 6)])
-        kb.row(_btn("⬅️ Назад", "sc:cfg"))
+        kb.row(_btn("◀ Назад", "sc:cfg"))
         return text, kb
 
     def rules_text_and_kb(self, page: int = 0) -> tuple[str, Any]:
@@ -108,12 +110,12 @@ class AutoScreensMixin:
         if pages > 1:
             nav_btns = []
             if page > 0:
-                nav_btns.append(_btn("◀️", f"sc:rules:p:{page - 1}"))
+                nav_btns.append(_btn("◀", f"sc:rules:p:{page - 1}"))
             nav_btns.append(_btn(f"{page + 1}/{pages}", "sc:noop"))
             if page + 1 < pages:
-                nav_btns.append(_btn("▶️", f"sc:rules:p:{page + 1}"))
+                nav_btns.append(_btn("▶", f"sc:rules:p:{page + 1}"))
             kb.row(*nav_btns)
-        kb.row(_btn("⬅️ Назад", "sc:cfg"))
+        kb.row(_btn("◀ Назад", "sc:cfg"))
         return text, kb
 
     def ntf_text_and_kb(self) -> tuple[str, Any]:
@@ -132,7 +134,12 @@ class AutoScreensMixin:
             ("⭐ Отзывы", "🟢" if nr else "🔴"),
             ("⚠️ Ошибки", "🟢" if ne else "🔴"),
         ])
-        text = f"🔔 <b>Уведомления Telegram</b>\n{rich_divider()}\n{ntf_kv}"
+        text = (
+            f"🔔 <b>Уведомления Telegram</b>\n"
+            f"{rich_divider()}\n"
+            f"{ntf_kv}\n"
+            f"<i>Выбери события, о которых бот будет присылать уведомления в этот чат.</i>"
+        )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn(f"{'🟢' if nm else '🔴'} Сообщения", "sc:tg:nm"),
@@ -149,7 +156,7 @@ class AutoScreensMixin:
             _btn(f"{'🟢' if nr else '🔴'} Отзывы", "sc:tg:nr"),
             _btn(f"{'🟢' if ne else '🔴'} Ошибки", "sc:tg:ne"),
         )
-        kb.add(_btn("⬅️ Назад", "sc:cfg"))
+        kb.add(_btn("◀ Назад", "sc:cfg"))
         return text, kb
 
     def blacklist_text_and_kb(self, page: int = 0) -> tuple[str, Any]:
@@ -198,13 +205,13 @@ class AutoScreensMixin:
         if pages > 1:
             nav_btns = []
             if page > 0:
-                nav_btns.append(_btn("◀️", f"sc:bl:p:{page - 1}"))
+                nav_btns.append(_btn("◀", f"sc:bl:p:{page - 1}"))
             nav_btns.append(_btn(f"{page + 1}/{pages}", "sc:noop"))
             if page + 1 < pages:
-                nav_btns.append(_btn("▶️", f"sc:bl:p:{page + 1}"))
+                nav_btns.append(_btn("▶", f"sc:bl:p:{page + 1}"))
             kb.row(*nav_btns)
         kb.row(_btn("➕ Добавить", "sc:bl:add", style="primary"))
-        kb.row(_btn("⬅️ Назад", "sc:cfg"))
+        kb.row(_btn("◀ Назад", "sc:cfg"))
         return text, kb
 
     def _handle_auto_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
@@ -239,7 +246,9 @@ class AutoScreensMixin:
             self._set_state(cid, "ar_text", uid)
             cur = self.store.get("auto_reply_text") or ""
             self._safe_edit(
-                f"✏️ Отправьте новый текст приветствия.\n\nТекущий:\n<code>{_esc(cur)}</code>",
+                f"✏️ Отправьте новый текст приветствия.\n"
+                f"Можно вставить <code>{{username}}</code> — подставится ник покупателя.\n\n"
+                f"Текущий:\n<code>{_esc(cur or '—')}</code>",
                 cid,
                 mid,
                 reply_markup=self._cancel_kb("cfg"),
@@ -262,7 +271,12 @@ class AutoScreensMixin:
             self._set_state(cid, f"review_tpl:{star_s}", uid)
             self._safe_edit(
                 f"⭐ Отправьте шаблон ответа на отзыв <b>{star_s}★</b> "
-                f"(или <code>-</code> чтобы очистить).\n\nТекущий:\n<code>{_esc(cur or '—')}</code>",
+                f"(или <code>-</code> чтобы очистить).\n\n"
+                f"<b>Доступные подстановки:</b>\n"
+                f"• <code>{{username}}</code> — ник покупателя\n"
+                f"• <code>{{order_id}}</code> — номер заказа\n"
+                f"• <code>{{rating}}</code> — оценка (1–5)\n\n"
+                f"Текущий:\n<code>{_esc(cur or '—')}</code>",
                 cid,
                 mid,
                 reply_markup=self._cancel_kb("rev"),
@@ -285,7 +299,8 @@ class AutoScreensMixin:
         if data == "sc:rule:add":
             self._set_state(cid, "rule_add", uid)
             self._safe_edit(
-                "🤖 Отправьте правило в формате:\n<code>фраза = ответ</code>",
+                "🤖 Отправьте правило в формате:\n<code>фраза = ответ</code>\n\n"
+                "<i>В ответе можно использовать <code>{username}</code> — подставится ник покупателя.</i>",
                 cid,
                 mid,
                 reply_markup=self._cancel_kb("rules"),

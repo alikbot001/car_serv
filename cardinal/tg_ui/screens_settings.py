@@ -41,16 +41,18 @@ class SettingsScreensMixin:
         bump_min = max(30, _safe_int(self.store.get("auto_bump_interval_min"), 240))
 
         cfg_kv = rich_kv_table([
-            ("Онлайн", "🟢" if eo else "🔴"),
-            ("Поднятие", f"{'🟢' if ab else '🔴'} ({bump_min} мин)"),
+            ("Вечный онлайн", "🟢" if eo else "🔴"),
+            ("Автоподнятие", f"{'🟢' if ab else '🔴'} ({bump_min} мин)"),
             ("Приветствие", "🟢" if ar else "🔴"),
-            ("Восстановление", "🟢" if arest else "🔴"),
-            ("Автоотключение", "🟢" if adis else "🔴"),
+            ("Возврат лотов", "🟢" if arest else "🔴"),
+            ("Скрыть пустые", "🟢" if adis else "🔴"),
         ])
         text = (
             f"⚙️ <b>Настройки Starvell Cardinal</b>\n"
             f"{rich_divider()}\n"
-            f"{cfg_kv}"
+            f"{cfg_kv}\n"
+            f"{rich_divider()}\n"
+            f"<i>Автоматика — онлайн и лоты · Отзывы и Автоответ — шаблоны в чат · Тех. раздел — ключи и диагностика.</i>"
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
@@ -81,11 +83,11 @@ class SettingsScreensMixin:
         bump_min = max(30, _safe_int(self.store.get("auto_bump_interval_min"), 240))
 
         auto_kv = rich_kv_table([
-            ("Онлайн", "🟢" if eo else "🔴"),
-            ("Поднятие", f"{'🟢' if ab else '🔴'} ({bump_min} мин)"),
+            ("Вечный онлайн", "🟢" if eo else "🔴"),
+            ("Автоподнятие", f"{'🟢' if ab else '🔴'} ({bump_min} мин)"),
             ("Приветствие", "🟢" if ar else "🔴"),
-            ("Восстановление", "🟢" if arest else "🔴"),
-            ("Автоотключение", "🟢" if adis else "🔴"),
+            ("Возврат лотов", "🟢" if arest else "🔴"),
+            ("Скрыть пустые", "🟢" if adis else "🔴"),
         ])
         ar_preview = _esc(_trim_text(ar_text, 100)) if ar_text else "—"
         text = (
@@ -93,22 +95,23 @@ class SettingsScreensMixin:
             f"{rich_divider()}\n"
             f"{auto_kv}\n"
             f"{rich_divider()}\n"
-            f"💬 <b>Приветствие:</b> <i>{ar_preview}</i>"
+            f"💬 <b>Приветствие:</b> <i>{ar_preview}</i>\n"
+            f"<i>Возврат лотов — снова включает лот после продажи · Скрыть пустые — выключает при остатке 0.</i>"
         )
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
-            _btn(f"{'🟢' if eo else '🔴'} Онлайн", "sc:tg:eo"),
-            _btn(f"{'🟢' if ab else '🔴'} Поднятие", "sc:tg:ab"),
+            _btn(f"{'🟢' if eo else '🔴'} Вечный онлайн", "sc:tg:eo"),
+            _btn(f"{'🟢' if ab else '🔴'} Автоподнятие", "sc:tg:ab"),
         )
         kb.add(
-            _btn(f"⏱ Раз в {bump_min}м", "sc:tg:abi"),
-            _btn("✏️ Приветствие", "sc:edit:ar"),
+            _btn(f"⏱ Интервал: {bump_min}м", "sc:tg:abi"),
+            _btn("✏️ Текст приветствия", "sc:edit:ar"),
         )
         kb.add(
             _btn(f"{'🟢' if ar else '🔴'} Приветствие", "sc:tg:ar"),
-            _btn(f"{'🟢' if arest else '🔴'} Восстановл.", "sc:tg:arest"),
+            _btn(f"{'🟢' if arest else '🔴'} Возврат лотов", "sc:tg:arest"),
         )
-        kb.add(_btn(f"{'🟢' if adis else '🔴'} Автооткл.", "sc:tg:adis"))
+        kb.add(_btn(f"{'🟢' if adis else '🔴'} Скрыть пустые", "sc:tg:adis"))
         kb.add(_btn("◀ Назад", "sc:cfg"))
         return text, kb
 

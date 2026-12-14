@@ -328,10 +328,10 @@ class OrdersScreensMixin:
         if pages > 1:
             nav_btns = []
             if page > 0:
-                nav_btns.append(_btn("◀️", f"sc:chats:p:{page - 1}"))
+                nav_btns.append(_btn("◀", f"sc:chats:p:{page - 1}"))
             nav_btns.append(_btn(f"{page + 1}/{pages}", "sc:noop"))
             if page + 1 < pages:
-                nav_btns.append(_btn("▶️", f"sc:chats:p:{page + 1}"))
+                nav_btns.append(_btn("▶", f"sc:chats:p:{page + 1}"))
             kb.row(*nav_btns)
 
         kb.add(

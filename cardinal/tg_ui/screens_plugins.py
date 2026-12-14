@@ -269,10 +269,10 @@ class PluginsScreensMixin:
         if pages > 1:
             nav_btns = []
             if page > 0:
-                nav_btns.append(_btn("◀️", f"sc:plugins:p:{page - 1}"))
+                nav_btns.append(_btn("◀", f"sc:plugins:p:{page - 1}"))
             nav_btns.append(_btn(f"{page + 1}/{pages}", "sc:noop"))
             if page + 1 < pages:
-                nav_btns.append(_btn("▶️", f"sc:plugins:p:{page + 1}"))
+                nav_btns.append(_btn("▶", f"sc:plugins:p:{page + 1}"))
             kb.row(*nav_btns)
 
         kb.row(_btn("➕ Загрузить плагин", "sc:padd", style="success"))
@@ -372,7 +372,7 @@ class PluginsScreensMixin:
         kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             _btn("🔄 Перезапуск", "sc:rst:ok", style="danger"),
-            _btn("✖️ Отмена", back_cb),
+            _btn("❌ Отмена", back_cb),
         )
         return text, kb
 

@@ -100,17 +100,17 @@ class LotsScreensMixin:
         if pages > 1:
             nav_btns = []
             if page > 0:
-                nav_btns.append(_btn("◀️", f"sc:offers:p:{page - 1}"))
+                nav_btns.append(_btn("◀", f"sc:offers:p:{page - 1}"))
             nav_btns.append(_btn(f"{page + 1}/{pages}", "sc:noop"))
             if page + 1 < pages:
-                nav_btns.append(_btn("▶️", f"sc:offers:p:{page + 1}"))
+                nav_btns.append(_btn("▶", f"sc:offers:p:{page + 1}"))
             kb.row(*nav_btns)
 
         kb.add(
             _btn("⬆️ Поднять", "sc:bump", style="success"),
             _btn("🔄 Обновить", "sc:offers:r"),
         )
-        kb.add(_btn("⬅️ Назад", "sc:main"))
+        kb.add(_btn("◀ Назад", "sc:main"))
         return text, kb
 
     def fees_text_and_kb(self) -> tuple[str, Any]:
@@ -140,7 +140,7 @@ class LotsScreensMixin:
             )
 
         kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(_btn("⬅️ Назад", "sc:tech"))
+        kb.add(_btn("◀ Назад", "sc:tech"))
         return f"{header}\n{rich_divider()}\n{body}", kb
 
     def do_bump(self, progress: ProgressAnimator | None = None) -> str:
@@ -256,7 +256,7 @@ class LotsScreensMixin:
                     from telebot.types import InlineKeyboardMarkup
 
                     err_kb = InlineKeyboardMarkup(row_width=1)
-                    err_kb.add(_btn("⬅️ Назад", "sc:offers"))
+                    err_kb.add(_btn("◀ Назад", "sc:offers"))
                     safe_edit_text(
                         self.bot,
                         cid,
@@ -404,7 +404,7 @@ class LotsScreensMixin:
                 from telebot.types import InlineKeyboardMarkup
 
                 err_kb = InlineKeyboardMarkup(row_width=1)
-                err_kb.add(_btn("⬅️ Назад", "sc:offers"))
+                err_kb.add(_btn("◀ Назад", "sc:offers"))
                 safe_edit_text(
                     self.bot,
                     cid,
