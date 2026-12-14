@@ -3519,21 +3519,21 @@ def _post_tg_rich_method(
     session = _get_tg_rich_session()
     markup_dict = _serialize_reply_markup_dict(reply_markup)
 
-    if photo_bytes is not None:
-        data: dict[str, str] = {
-            "chat_id": str(chat_id),
-            "rich_message": json.dumps(rich_message, ensure_ascii=False),
-        }
-        if message_id is not None:
-            data["message_id"] = str(message_id)
-        if markup_dict is not None:
-            data["reply_markup"] = json.dumps(markup_dict, ensure_ascii=False)
-        if photo_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            files = {"banner_img": ("banner.png", photo_bytes, "image/png")}
-        else:
-            files = {"banner_img": ("banner.jpg", photo_bytes, "image/jpeg")}
-        resp = session.post(url, data=data, files=files, timeout=_TG_RICH_TIMEOUT_SEC)
-    else:
+    def _do_post(sess: Any) -> Any:
+        if photo_bytes is not None:
+            data: dict[str, str] = {
+                "chat_id": str(chat_id),
+                "rich_message": json.dumps(rich_message, ensure_ascii=False),
+            }
+            if message_id is not None:
+                data["message_id"] = str(message_id)
+            if markup_dict is not None:
+                data["reply_markup"] = json.dumps(markup_dict, ensure_ascii=False)
+            if photo_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                files = {"banner_img": ("banner.png", photo_bytes, "image/png")}
+            else:
+                files = {"banner_img": ("banner.jpg", photo_bytes, "image/jpeg")}
+            return sess.post(url, data=data, files=files, timeout=_TG_RICH_TIMEOUT_SEC)
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "rich_message": rich_message,
@@ -3542,7 +3542,18 @@ def _post_tg_rich_method(
             payload["message_id"] = message_id
         if markup_dict is not None:
             payload["reply_markup"] = markup_dict
-        resp = session.post(url, json=payload, timeout=_TG_RICH_TIMEOUT_SEC)
+        return sess.post(url, json=payload, timeout=_TG_RICH_TIMEOUT_SEC)
+
+    try:
+        resp = _do_post(session)
+    except Exception:
+        # Stale keep-alive socket or brief network blip: retry once on a fresh session
+        try:
+            import requests as _req
+            with _req.Session() as fresh_sess:
+                resp = _do_post(fresh_sess)
+        except Exception:
+            raise
 
     try:
         body = resp.json()
@@ -3698,7 +3709,7 @@ def send_rich_card(
                 parsed = _parse_tg_message_result(result, chat_id)
                 _remember_msg_kind(chat_id, getattr(parsed, "message_id", None), "rich")
                 return parsed
-            log.debug(
+            log.warning(
                 "sendRichMessage fallback to legacy HTML: %s",
                 _redact_secrets(str(err_desc).replace(token, "***")),
             )

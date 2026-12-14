@@ -1,0 +1,26 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# User runtime data & plugins
+storage/
+plugins/
+plugins_disabled/
+backups/
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Release archives & internal audit docs
+*.zip
+audit_v3/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
