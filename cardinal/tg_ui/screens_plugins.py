@@ -748,11 +748,11 @@ class PluginsScreensMixin:
                     except OSError as dup_exc:
                         log.warning("не удалось удалить дубликат %s из plugins_disabled: %s", fname, dup_exc)
                     self._clear_state(msg.chat.id, uid)
-                    text, kb = self.plugins_text_and_kb()
                     from telebot.types import InlineKeyboardMarkup
 
                     rst_kb = InlineKeyboardMarkup(row_width=1)
                     rst_kb.add(_btn("🔄 Перезапустить", "sc:rst:pl", style="danger"))
+                    rst_kb.add(_btn("◀ К плагинам", "sc:plg"))
                     saved_meta = self._read_plugin_meta(fname)
                     self._safe_reply(
                         msg,
@@ -760,7 +760,6 @@ class PluginsScreensMixin:
                         "Изменения вступят в силу после перезапуска Starvell Cardinal.",
                         reply_markup=rst_kb,
                     )
-                    self._safe_send(msg.chat.id, text, reply_markup=kb)
                 except py_compile.PyCompileError as exc:
                     safe_err = _sanitize_pycompile_error(exc, fname)
                     log.warning("plugin syntax error (%s): %s", fname, safe_err)
