@@ -17,6 +17,7 @@ from cardinal.tg_ui.kit import (
     _truncate_html,
     rich_data_table,
     rich_divider,
+    rich_kv_table,
 )
 
 log = logging.getLogger("starvell.tg_ui.hold")
@@ -183,15 +184,20 @@ def _format_hold_schedule_block(
         return ""
 
     sep = f"\n{rich_divider()}\n" if rich else "\n\n"
+    held_hdr = (
+        f"⏳ <b>В холде: {kopeks_to_rub(held_val):.2f} ₽</b>\n"
+        if (rich and held_val is not None and held_val > 0)
+        else "⏳ "
+    )
     if not available:
         source = str(schedule.get("source") or "").strip().lower()
         if source == "unavailable":
-            return f"{sep}⏳ <i>Расписание холда доступно при подключённой веб-сессии</i>"
+            return f"{sep}{held_hdr}<i>Расписание холда доступно при подключённой веб-сессии</i>"
         if source == "auth_expired":
-            return f"{sep}⏳ <i>Расписание холда недоступно: обновите веб-куки Starvell</i>"
-        return f"{sep}⏳ <i>Расписание холда временно недоступно</i>"
+            return f"{sep}{held_hdr}<i>Расписание холда недоступно: обновите веб-куки Starvell</i>"
+        return f"{sep}{held_hdr}<i>Расписание холда временно недоступно</i>"
     if not items:
-        return f"{sep}⏳ <i>Разморозка холда: активные транзакции не найдены</i>"
+        return f"{sep}{held_hdr}<i>Разморозка холда: активные транзакции не найдены</i>"
 
     shown = items[: max(1, int(max_items))]
     base_wall = float(now_wall_ts) if now_wall_ts is not None else time.time()
@@ -201,27 +207,29 @@ def _format_hold_schedule_block(
         nearest = min(items, key=lambda i: float(i.get("release_ts") or 0.0))
         nearest_ts = float(nearest.get("release_ts") or 0.0)
         nearest_amt = f"{kopeks_to_rub(int(nearest.get('amount_kopeks') or 0)):.2f}"
-        nearest_dt = _format_hold_release_dt(nearest_ts)
         nearest_cd = _format_hold_countdown(max(0, int(nearest_ts - effective_now)))
-        nearest_dt_part = f" · {nearest_dt}" if nearest_dt else ""
 
         latest_ts = max(float(i.get("release_ts") or 0.0) for i in items)
         latest_dt = _format_hold_release_dt(latest_ts)
         latest_cd = _format_hold_countdown(max(0, int(latest_ts - effective_now)))
-        latest_val = f"<b>{latest_dt}</b> (через {_esc(latest_cd)})" if latest_dt else f"через <b>{_esc(latest_cd)}</b>"
+        latest_val = f"<b>{latest_dt}</b> ({_esc(latest_cd)})" if latest_dt else f"<b>{_esc(latest_cd)}</b>"
 
-        summary_lines = [
-            f"Ближайшая: <b>{nearest_amt} ₽</b>{nearest_dt_part} (через {_esc(nearest_cd)})",
-            f"Всё разморозится: {latest_val}",
-        ]
         total_kopeks = sum(int(i.get("amount_kopeks") or 0) for i in items)
-        if len(items) > 1:
-            total_rub = kopeks_to_rub(total_kopeks)
-            summary_lines.append(f"Всего: <b>{len(items)} шт.</b> на <b>{total_rub:.2f} ₽</b>")
+        total_rub = kopeks_to_rub(total_kopeks)
+        held_row_val = (
+            f"<b>{total_rub:.2f} ₽</b> ({len(items)} шт.)"
+            if len(items) > 1
+            else f"<b>{total_rub:.2f} ₽</b>"
+        )
+        hold_rows: list[tuple[str, str]] = [
+            ("В холде", held_row_val),
+            ("Ближайшая", f"<b>{nearest_amt} ₽</b> ({_esc(nearest_cd)})"),
+            ("Всё разморозится", latest_val),
+        ]
         if held_val is not None and held_val - total_kopeks >= 1:
             diff_rub = kopeks_to_rub(held_val - total_kopeks)
-            summary_lines.append(f"Без таймера / в обработке: <b>{diff_rub:.2f} ₽</b>")
-        return f"{sep}⏳ <b>Разморозка холда</b>\n" + "\n".join(summary_lines)
+            hold_rows.append(("Без таймера", f"<b>{diff_rub:.2f} ₽</b>"))
+        return f"{sep}⏳ <b>Разморозка холда</b>\n" + rich_kv_table(hold_rows)
 
     lines: list[str] = []
     for item in shown:

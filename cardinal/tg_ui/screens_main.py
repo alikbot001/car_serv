@@ -608,9 +608,10 @@ class MainScreensMixin:
         rub_k = summary.get("rub_kopeks")
         held_k = summary.get("held_kopeks")
         withdrawable_k = summary.get("withdrawable_kopeks")
-        rub_str = f"{kopeks_to_rub(rub_k):.2f} ₽" if rub_k is not None else "—"
-        held_str = f"{kopeks_to_rub(held_k):.2f} ₽" if held_k is not None else "—"
-        withdrawable_str = f"{kopeks_to_rub(withdrawable_k):.2f} ₽" if withdrawable_k is not None else "—"
+        avail_k = withdrawable_k if withdrawable_k is not None else rub_k
+        total_k = self._resolve_total_balance_kopeks(summary)
+        total_str = f"{kopeks_to_rub(total_k):.2f} ₽" if total_k is not None else "—"
+        withdrawable_str = f"{kopeks_to_rub(avail_k):.2f} ₽" if avail_k is not None else "—"
 
         rate = summary.get("usdt_rub_rate")
         rate_str = f"{_esc(str(rate))} ₽" if rate is not None else "—"
@@ -619,8 +620,7 @@ class MainScreensMixin:
             ("Аккаунт", f"<code>{username_esc}</code>"),
             ("Отзывы", reviews_line),
             ("Заказы", f"<b>{completed_str}</b>"),
-            ("Баланс", f"<b>{rub_str}</b>"),
-            ("Холд", f"<b>{held_str}</b>"),
+            ("Общий баланс", f"<b>{total_str}</b>"),
             ("К выводу", f"<b>{withdrawable_str}</b>"),
             ("USDT/RUB", f"<b>{rate_str}</b>"),
         ])
@@ -710,13 +710,29 @@ class MainScreensMixin:
         return self._format_profile_caption_and_kb(summary)
 
     @staticmethod
-    def _build_profile_banner_rows(summary: dict[str, Any] | None) -> list[tuple[Any, ...]]:
+    def _resolve_total_balance_kopeks(summary: dict[str, Any] | None) -> int | None:
+        if not isinstance(summary, dict):
+            return None
+        rub_k = summary.get("rub_kopeks")
+        held_k = summary.get("held_kopeks")
+        withdrawable_k = summary.get("withdrawable_kopeks")
+        base_k = rub_k if rub_k is not None else withdrawable_k
+        if base_k is not None and held_k is not None:
+            return int(base_k) + max(0, int(held_k))
+        if base_k is not None:
+            return int(base_k)
+        if held_k is not None:
+            return max(0, int(held_k))
+        return None
+
+    @classmethod
+    def _build_profile_banner_rows(cls, summary: dict[str, Any] | None) -> list[tuple[Any, ...]]:
         if not isinstance(summary, dict):
             return []
         rows: list[tuple[Any, ...]] = []
-        rub_k = summary.get("rub_kopeks")
-        if rub_k is not None:
-            rows.append(("Баланс", f"{kopeks_to_rub(rub_k):.2f} ₽", "#4ADE80"))
+        total_k = cls._resolve_total_balance_kopeks(summary)
+        if total_k is not None:
+            rows.append(("Баланс", f"{kopeks_to_rub(total_k):.2f} ₽", "#4ADE80"))
         rating = summary.get("rating")
         reviews_count = summary.get("reviews_count")
         if reviews_count is not None:
