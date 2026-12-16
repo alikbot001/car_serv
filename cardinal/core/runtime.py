@@ -452,6 +452,7 @@ class PluginHost:
         self._exec_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._pending_futures: set[Future] = set()
+        self._max_pending_futures: int = 256
         self._shutdown: bool = False
 
     def _get_executor(self) -> ThreadPoolExecutor | None:
@@ -459,7 +460,7 @@ class PluginHost:
             if self._shutdown:
                 return None
             if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-dispatch")
+                self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="sv-dispatch")
             return self._executor
 
     def _on_future_done(self, fut: Future) -> None:
@@ -470,8 +471,17 @@ class PluginHost:
         with self._exec_lock:
             if self._shutdown:
                 return
+            if len(self._pending_futures) >= self._max_pending_futures:
+                log.warning(
+                    "PluginHost._submit_async: очередь задач переполнена (%d >= %d), пропускаю %s.%s",
+                    len(self._pending_futures),
+                    self._max_pending_futures,
+                    getattr(module, "NAME", "?"),
+                    getattr(fn, "__name__", fn),
+                )
+                return
             if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-dispatch")
+                self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="sv-dispatch")
             fut = self._executor.submit(self._safe, module, fn, self.cardinal, *args)
             self._pending_futures.add(fut)
         fut.add_done_callback(self._on_future_done)
@@ -556,7 +566,26 @@ class PluginHost:
         except Exception:
             sys.modules.pop(name, None)
             raise
-        self.plugins.append(module)
+        target_file = str(path)
+        try:
+            target_resolved = str(path.resolve())
+        except Exception:
+            target_resolved = target_file
+        replaced = False
+        for idx, existing in enumerate(self.plugins):
+            existing_file = getattr(existing, "__file__", "") or ""
+            if not existing_file:
+                continue
+            try:
+                existing_resolved = str(Path(existing_file).resolve())
+            except Exception:
+                existing_resolved = existing_file
+            if existing_file == target_file or existing_resolved == target_resolved:
+                self.plugins[idx] = module
+                replaced = True
+                break
+        if not replaced:
+            self.plugins.append(module)
         log.info("плагин загружен: %s (%s)", getattr(module, "NAME", path.stem), getattr(module, "VERSION", "?"))
         return module
 
@@ -608,7 +637,7 @@ class PluginHost:
         use_async = (
             self.async_dispatch
             and not sync
-            and attr in ("BIND_TO_NEW_ORDER", "BIND_TO_NEW_MESSAGE")
+            and attr in ("BIND_TO_NEW_ORDER", "BIND_TO_NEW_MESSAGE", "BIND_TO_ORDER_STATUS_CHANGED")
         )
 
         def _invoke(module: Any, fn: Any) -> None:
@@ -675,9 +704,11 @@ class StarvellCardinal:
         self._rate_cache_max: int = 32
         self._chats_cache: tuple[float, list] | None = None
         self._orders_sync_lock = threading.Lock()
+        self._orders_sync_running: bool = False
         self._orders_sync_ts: float = 0.0
         self._orders_sync_summary: dict[str, int] = {"synced": 0, "pages": 0, "error": 0}
         self._profile_summary_cache: tuple[float, dict[str, Any]] | None = None
+        self._profile_inflight_event: threading.Event | None = None
         self._avatar_cache: tuple[float, str, bytes | None] | None = None
         self._hold_schedule_cache: tuple[float, float, dict[str, Any]] | None = None
         self._sent_msg_origins: OrderedDict[str, tuple[float, str]] = OrderedDict()
@@ -891,69 +922,111 @@ class StarvellCardinal:
             last_ts = float(getattr(self, "_orders_sync_ts", 0.0) or 0.0)
             if not force and last_ts > 0.0 and (now - last_ts) < ttl:
                 return dict(getattr(self, "_orders_sync_summary", {"synced": 0, "pages": 0, "error": 0}))
+            if getattr(self, "_orders_sync_running", False):
+                return dict(getattr(self, "_orders_sync_summary", {"synced": 0, "pages": 0, "error": 0}))
+            self._orders_sync_running = True
 
-            synced = 0
-            pages = 0
-            offset = 0
-            step = max(1, min(int(page_size or 100), 100))
-            limit_pages = max(1, int(max_pages or 1))
-            had_error = 0
+        synced = 0
+        pages = 0
+        offset = 0
+        step = max(1, min(int(page_size or 100), 100))
+        limit_pages = max(1, int(max_pages or 1))
+        had_error = 0
 
-            try:
-                for _ in range(limit_pages):
-                    page = self.api.orders_list(limit=step, offset=offset)
-                    batch = (page or {}).get("data") or []
-                    pages += 1
-                    if not batch:
-                        break
-                    page_all_older = stop_before_ts is not None
-                    page_has_ts = False
-                    for item in batch:
-                        if not isinstance(item, dict):
-                            continue
-                        oid = str(item.get("id") or "").strip()
-                        if not oid:
-                            continue
-                        order = order_from_api(item)
-                        self._record_order_meta(order, fallback_status=order.status or "CREATED")
-                        if self.store.is_order_seen(oid):
-                            old_st = self.store.get_order_status(oid)
-                            if order.status and order.status != old_st:
-                                self.store.update_order_status(oid, order.status)
-                        synced += 1
-                        if stop_before_ts is not None and order.created_ts > 0:
-                            page_has_ts = True
-                            if order.created_ts >= stop_before_ts:
-                                page_all_older = False
-                    if stop_before_ts is not None and page_has_ts and page_all_older:
-                        break
-                    if not (page or {}).get("hasMore"):
-                        break
-                    offset += step
-            except (SellerApiError, requests.RequestException) as exc:
-                had_error = 1
-                log.warning("sync_orders_history ошибка API/сети (synced=%s, pages=%s): %s", synced, pages, exc)
-            except Exception as exc:
-                had_error = 1
-                log.warning("sync_orders_history ошибка (synced=%s, pages=%s): %s", synced, pages, exc)
-
+        try:
+            for _ in range(limit_pages):
+                page = self.api.orders_list(limit=step, offset=offset)
+                batch = (page or {}).get("data") or []
+                pages += 1
+                if not batch:
+                    break
+                page_all_older = stop_before_ts is not None
+                page_has_ts = False
+                for item in batch:
+                    if not isinstance(item, dict):
+                        continue
+                    oid = str(item.get("id") or "").strip()
+                    if not oid:
+                        continue
+                    order = order_from_api(item)
+                    self._record_order_meta(order, fallback_status=order.status or "CREATED")
+                    if self.store.is_order_seen(oid):
+                        old_st = self.store.get_order_status(oid)
+                        if order.status and order.status != old_st:
+                            self.store.update_order_status(oid, order.status)
+                    synced += 1
+                    if stop_before_ts is not None and order.created_ts > 0:
+                        page_has_ts = True
+                        if order.created_ts >= stop_before_ts:
+                            page_all_older = False
+                if stop_before_ts is not None and page_has_ts and page_all_older:
+                    break
+                if not (page or {}).get("hasMore"):
+                    break
+                offset += step
+        except (SellerApiError, requests.RequestException) as exc:
+            had_error = 1
+            log.warning("sync_orders_history ошибка API/сети (synced=%s, pages=%s): %s", synced, pages, exc)
+        except Exception as exc:
+            had_error = 1
+            log.warning("sync_orders_history ошибка (synced=%s, pages=%s): %s", synced, pages, exc)
+        finally:
             summary = {"synced": synced, "pages": pages, "error": had_error}
-            if had_error == 0 or synced > 0:
-                self._orders_sync_ts = time.monotonic()
-                self._orders_sync_summary = dict(summary)
-            return summary
+            with lock:
+                if had_error == 0 or synced > 0:
+                    self._orders_sync_ts = time.monotonic()
+                    self._orders_sync_summary = dict(summary)
+                self._orders_sync_running = False
+        return summary
 
     def get_profile_summary(self, *, ttl: float = 120.0, force: bool = False) -> dict[str, Any]:
         """Агрегирует данные профиля Starvell (аккаунт, отзывы, заказы, баланс, курс, аватар) с TTL-кешем."""
-        now = time.monotonic()
         prev_summary: dict[str, Any] | None = None
-        with self._cache_lock:
-            cached = getattr(self, "_profile_summary_cache", None)
-            if cached is not None:
-                prev_summary = dict(cached[1])
-                if not force and (now - cached[0]) < ttl:
-                    return dict(cached[1])
+        wait_event: threading.Event | None = None
+        is_leader = False
 
+        for _ in range(2):
+            now = time.monotonic()
+            with self._cache_lock:
+                cached = getattr(self, "_profile_summary_cache", None)
+                if cached is not None:
+                    prev_summary = dict(cached[1])
+                    if not force and (now - cached[0]) < ttl:
+                        return dict(cached[1])
+                inflight = getattr(self, "_profile_inflight_event", None)
+                if inflight is not None:
+                    wait_event = inflight
+                else:
+                    wait_event = threading.Event()
+                    self._profile_inflight_event = wait_event
+                    is_leader = True
+                    break
+
+            finished = wait_event.wait(timeout=30.0)
+            now = time.monotonic()
+            with self._cache_lock:
+                cached = getattr(self, "_profile_summary_cache", None)
+                if cached is not None and (now - cached[0]) < max(ttl, 5.0):
+                    return dict(cached[1])
+            if not finished and prev_summary is not None:
+                return dict(prev_summary)
+
+        try:
+            return self._fetch_profile_summary_uncached(ttl=ttl, force=force, prev_summary=prev_summary)
+        finally:
+            if is_leader and wait_event is not None:
+                with self._cache_lock:
+                    if getattr(self, "_profile_inflight_event", None) is wait_event:
+                        self._profile_inflight_event = None
+                wait_event.set()
+
+    def _fetch_profile_summary_uncached(
+        self,
+        *,
+        ttl: float,
+        force: bool,
+        prev_summary: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         me_data: dict[str, Any] = dict(getattr(self, "me", None) or {})
         if force or not me_data:
             try:
@@ -1936,7 +2009,7 @@ class Runtime:
         wait_sec = self._feature_timeout if timeout is None else max(0.1, float(timeout))
         with self._feature_exec_lock:
             if self._feature_executor is None:
-                self._feature_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sv-features")
+                self._feature_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="sv-features")
             ex = self._feature_executor
         fut = ex.submit(fn)
         try:
@@ -2377,7 +2450,15 @@ class Runtime:
             if not batch:
                 break
             all_reviews.extend(batch)
-            if not page.get("hasMore"):
+            page_has_unseen = False
+            for raw in batch:
+                if not isinstance(raw, dict):
+                    continue
+                rid = str(raw.get("id") or raw.get("publicId") or "").strip()
+                if rid and not self.cardinal.store.is_review_seen(rid):
+                    page_has_unseen = True
+                    break
+            if not page_has_unseen or not page.get("hasMore"):
                 break
             offset += len(batch)
 

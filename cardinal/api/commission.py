@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from typing import Any
@@ -64,13 +65,71 @@ class CommissionManager:
         self.store = store
         self.web = web
         self.api = api
+        self._cache_lock = threading.RLock()
+        self._cache: dict[int, CommissionRecord] | None = None
+
+    def _ensure_cache_locked(self) -> dict[int, CommissionRecord]:
+        if self._cache is None:
+            rows = self.store.list_commissions()
+            self._cache = {
+                rec.category_id: rec
+                for rec in (CommissionRecord.from_row(r) for r in rows)
+            }
+        return self._cache
+
+    def invalidate_cache(self, category_id: int | None = None) -> None:
+        """Сбрасывает или точечно обновляет RAM-кеш комиссий."""
+        with self._cache_lock:
+            if category_id is None or self._cache is None:
+                self._cache = None
+                return
+            cid = int(category_id)
+            row = self.store.get_commission(cid)
+            if row:
+                self._cache[cid] = CommissionRecord.from_row(row)
+            else:
+                self._cache.pop(cid, None)
 
     def get(self, category_id: int) -> CommissionRecord | None:
-        row = self.store.get_commission(int(category_id))
-        return CommissionRecord.from_row(row) if row else None
+        cid = int(category_id)
+        with self._cache_lock:
+            cache = self._ensure_cache_locked()
+            return cache.get(cid)
 
     def list_all(self) -> list[CommissionRecord]:
-        return [CommissionRecord.from_row(r) for r in self.store.list_commissions()]
+        with self._cache_lock:
+            cache = self._ensure_cache_locked()
+            return [cache[cid] for cid in sorted(cache)]
+
+    def upsert_commission(
+        self,
+        category_id: int,
+        buyer_markup_pct: str | Decimal,
+        seller_fee_pct: str | Decimal,
+        fee_mode: str = "buyer_markup",
+        sample_seller_kopeks: int = 0,
+        sample_buyer_kopeks: int = 0,
+        source: str = "auto_readback",
+    ) -> CommissionRecord | None:
+        cid = int(category_id)
+        self.store.upsert_commission(
+            category_id=cid,
+            buyer_markup_pct=str(buyer_markup_pct),
+            seller_fee_pct=str(seller_fee_pct),
+            fee_mode=str(fee_mode),
+            sample_seller_kopeks=int(sample_seller_kopeks),
+            sample_buyer_kopeks=int(sample_buyer_kopeks),
+            source=str(source),
+        )
+        self.invalidate_cache(cid)
+        return self.get(cid)
+
+    def delete(self, category_id: int) -> None:
+        cid = int(category_id)
+        self.store.delete_commission(cid)
+        with self._cache_lock:
+            if self._cache is not None:
+                self._cache.pop(cid, None)
 
     @staticmethod
     def compute_rates(seller_rub: Decimal, buyer_rub: Decimal) -> tuple[Decimal, Decimal]:
@@ -136,7 +195,7 @@ class CommissionManager:
 
         if not skip_upsert:
             fee_mode = existing.fee_mode if existing is not None else "buyer_markup"
-            self.store.upsert_commission(
+            rec = self.upsert_commission(
                 category_id=cid,
                 buyer_markup_pct=str(buyer_markup_pct),
                 seller_fee_pct=str(seller_fee_pct),
@@ -145,7 +204,8 @@ class CommissionManager:
                 sample_buyer_kopeks=b_kopeks,
                 source="auto_readback",
             )
-        rec = self.get(cid)
+        else:
+            rec = existing
 
         if auto_adjust and target_buyer_rub is not None and rec is not None and self.api is not None:
             try:

@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Iterator
 
@@ -116,6 +117,10 @@ CREATE INDEX IF NOT EXISTS idx_seen_messages_chat ON seen_messages(chat_id, seen
 CREATE INDEX IF NOT EXISTS idx_chats_peer ON chats(peer_public_id, updated_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_order_short_ids_created ON order_short_ids(created_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_ts ON chat_messages(chat_id, created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_tg_msg_links_created ON tg_msg_links(created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_blacklist_username_nocase ON blacklist(lower(username));
+CREATE INDEX IF NOT EXISTS idx_offers_updated ON offers(updated_ts DESC);
 """
 
 
@@ -124,16 +129,12 @@ class Store:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._local = threading.local()
-        self._conns_lock = threading.Lock()
-        self._conns: list[sqlite3.Connection] = []
-        self._conn_gen: int = 0
+        self._conn: sqlite3.Connection | None = None
+        self._chat_short_cache: OrderedDict[str, int] = OrderedDict()
+        self._chat_short_cache_max: int = 1024
         self._tg_link_writes = 0
         self._chat_msg_writes = 0
-        with self._lock, self._conn() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+        with self._lock, self._tx() as conn:
             conn.executescript(SCHEMA)
             self._migrate_columns(conn)
 
@@ -161,52 +162,61 @@ class Store:
         if "remote_updated_at" not in chat_cols:
             conn.execute("ALTER TABLE chats ADD COLUMN remote_updated_at TEXT NOT NULL DEFAULT ''")
 
-    def _get_thread_conn(self) -> sqlite3.Connection:
-        with self._conns_lock:
-            gen = self._conn_gen
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None and getattr(self._local, "gen", None) == gen:
-            return conn
-        conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        with self._conns_lock:
-            self._local.conn = conn
-            self._local.gen = self._conn_gen
-            self._conns.append(conn)
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        conn = sqlite3.connect(self.path, timeout=15.0, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA journal_size_limit=4194304")
+            conn.execute("PRAGMA wal_autocheckpoint=500")
+            conn.execute("PRAGMA temp_store=MEMORY")
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        self._conn = conn
         return conn
 
     @contextlib.contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_thread_conn()
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._ensure_conn()
             try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
-            raise
+                yield conn
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
 
     def close(self) -> None:
-        """Закрывает все открытые SQLite-соединения во всех потоках."""
-        with self._lock, self._conns_lock:
-            self._conn_gen += 1
-            for conn in self._conns:
+        """Закрывает SQLite-соединение после WAL-чекпоинта."""
+        with self._lock:
+            self._chat_short_cache.clear()
+            conn = self._conn
+            self._conn = None
+            if conn is not None:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
                 try:
                     conn.close()
                 except Exception:
                     pass
-            self._conns.clear()
-            self._local.conn = None
-            self._local.gen = self._conn_gen
 
     # ---------------------------------------------------------------- лоты
     def bind_offer(self, offer_id: str, title: str = "", node: str = "", price_kopeks: int = 0,
                    availability: int | None = None, is_active: bool = True, extra: dict | None = None) -> None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO offers(offer_id,title,node,price_kopeks,availability,is_active,extra,updated_ts)"
                 " VALUES(?,?,?,?,?,?,?,?)"
@@ -240,7 +250,7 @@ class Store:
             ))
         if not rows:
             return
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.executemany(
                 "INSERT INTO offers(offer_id,title,node,price_kopeks,availability,is_active,extra,updated_ts)"
                 " VALUES(?,?,?,?,?,?,?,?)"
@@ -253,7 +263,7 @@ class Store:
     def prune_offers_except(self, keep_ids: set[str]) -> int:
         """Удаляет из локального зеркала лоты, которых нет в keep_ids."""
         clean_keep = {str(x) for x in (keep_ids or set()) if x}
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             if not clean_keep:
                 cur = conn.execute("DELETE FROM offers")
                 return int(cur.rowcount or 0)
@@ -265,11 +275,11 @@ class Store:
             return len(to_delete)
 
     def unbind_offer(self, offer_id: str) -> None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute("DELETE FROM offers WHERE offer_id=?", (offer_id,))
 
     def offers(self) -> list[dict]:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             rows = [dict(r) for r in conn.execute("SELECT * FROM offers ORDER BY updated_ts DESC")]
         for row in rows:
             row["extra"] = json.loads(row["extra"] or "{}")
@@ -277,7 +287,7 @@ class Store:
         return rows
 
     def offer(self, offer_id: str) -> dict | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT * FROM offers WHERE offer_id=?", (offer_id,)).fetchone()
         if not row:
             return None
@@ -288,25 +298,25 @@ class Store:
 
     # ------------------------------------------------------------ дедупликация
     def is_order_seen(self, order_id: str) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT 1 FROM seen_orders WHERE order_id=?", (str(order_id),)).fetchone()
         return row is not None
 
     def get_order_status(self, order_id: str) -> str | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT status FROM seen_orders WHERE order_id=?", (str(order_id),)).fetchone()
         return str(row["status"]) if row else None
 
     def update_order_status(self, order_id: str, status: str) -> None:
         oid = str(order_id)
         st = str(status or "")
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute("UPDATE seen_orders SET status=? WHERE order_id=?", (st, oid))
             conn.execute("UPDATE order_short_ids SET status=? WHERE order_id=?", (st, oid))
 
     def mark_order_seen(self, order_id: str, status: str = "CREATED") -> bool:
         """True — заказ новый, False — уже обрабатывали."""
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO seen_orders(order_id, seen_ts, status) VALUES(?,?,?)",
                 (str(order_id), int(time.time()), str(status or "CREATED")),
@@ -314,24 +324,24 @@ class Store:
             return cur.rowcount == 1
 
     def mark_message_seen(self, message_id: str, chat_id: str) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute("INSERT OR IGNORE INTO seen_messages(message_id, chat_id, seen_ts) VALUES(?,?,?)",
                                (message_id, chat_id, int(time.time())))
             return cur.rowcount == 1
 
     def is_review_seen(self, review_id: str) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT 1 FROM seen_reviews WHERE review_id=?", (str(review_id),)).fetchone()
         return row is not None
 
     def mark_review_seen(self, review_id: str) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute("INSERT OR IGNORE INTO seen_reviews(review_id, seen_ts) VALUES(?,?)",
                                (str(review_id), int(time.time())))
             return cur.rowcount == 1
 
     def last_message_id(self, chat_id: str) -> str | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute(
                 "SELECT message_id FROM seen_messages WHERE chat_id=? ORDER BY seen_ts DESC, rowid DESC LIMIT 1",
                 (chat_id,),
@@ -367,7 +377,7 @@ class Store:
             if created_ts and not isinstance(created_ts, bool) and int(created_ts) > 0
             else int(time.time())
         )
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO chat_messages("
                 " message_id, chat_id, author_id, author_name, direction, source, content, images_json, created_ts"
@@ -400,18 +410,21 @@ class Store:
             self._chat_msg_writes += 1
             if self._chat_msg_writes >= 100:
                 self._chat_msg_writes = 0
-                conn.execute(
-                    "DELETE FROM chat_messages WHERE rowid NOT IN ("
-                    " SELECT rowid FROM chat_messages ORDER BY created_ts DESC, rowid DESC LIMIT 5000"
-                    ")"
-                )
+                cutoff = conn.execute(
+                    "SELECT created_ts FROM chat_messages ORDER BY created_ts DESC LIMIT 1 OFFSET 5000"
+                ).fetchone()
+                if cutoff is not None:
+                    conn.execute(
+                        "DELETE FROM chat_messages WHERE created_ts < ?",
+                        (cutoff["created_ts"],),
+                    )
 
     def list_chat_messages(self, chat_id: str, limit: int = 15) -> list[dict]:
         cid = str(chat_id or "").strip()
         if not cid:
             return []
         lim = max(1, int(limit or 15))
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
                 "SELECT message_id, chat_id, author_id, author_name, direction, source, content, images_json, created_ts"
                 " FROM chat_messages WHERE chat_id=?"
@@ -434,7 +447,7 @@ class Store:
         if not mids:
             return {}
         out: dict[str, str] = {}
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             for i in range(0, len(mids), 500):
                 chunk = mids[i : i + 500]
                 placeholders = ",".join("?" for _ in chunk)
@@ -457,7 +470,7 @@ class Store:
         now_ts = int(time.time())
         lmid = "" if last_msg_id is None else str(last_msg_id)
         rupd = "" if remote_updated_at is None else str(remote_updated_at)
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO chats(chat_id,peer_public_id,peer_username,updated_ts,last_msg_id,remote_updated_at)"
                 " VALUES(?,?,?,?,?,?)"
@@ -489,7 +502,7 @@ class Store:
             normalized.append((cid, pid, puname, now_ts, lmid, rupd))
         if not normalized:
             return
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.executemany(
                 "INSERT INTO chats(chat_id,peer_public_id,peer_username,updated_ts,last_msg_id,remote_updated_at)"
                 " VALUES(?,?,?,?,?,?)"
@@ -504,27 +517,29 @@ class Store:
 
     def chat_watermarks(self, chat_ids: list[str]) -> dict[str, tuple[str, str]]:
         """Возвращает {chat_id: (last_msg_id, remote_updated_at)} для списка chat_id."""
-        cids = [str(c) for c in chat_ids if c]
+        cids = [str(c) for c in (chat_ids or []) if c]
         if not cids:
             return {}
         out: dict[str, tuple[str, str]] = {}
-        with self._lock, self._conn() as conn:
-            placeholders = ",".join("?" for _ in cids)
-            for r in conn.execute(
-                f"SELECT chat_id, last_msg_id, remote_updated_at FROM chats WHERE chat_id IN ({placeholders})",
-                cids,
-            ).fetchall():
-                out[str(r["chat_id"])] = (str(r["last_msg_id"] or ""), str(r["remote_updated_at"] or ""))
+        with self._lock, self._tx() as conn:
+            for i in range(0, len(cids), 500):
+                chunk = cids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT chat_id, last_msg_id, remote_updated_at FROM chats WHERE chat_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    out[str(r["chat_id"])] = (str(r["last_msg_id"] or ""), str(r["remote_updated_at"] or ""))
         return out
 
     def chat_by_peer(self, peer_public_id: str) -> str | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT chat_id FROM chats WHERE peer_public_id=? ORDER BY updated_ts DESC LIMIT 1",
                                (peer_public_id,)).fetchone()
         return row["chat_id"] if row else None
 
     def chat_info(self, chat_id: str) -> dict | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute(
                 "SELECT chat_id, peer_public_id, peer_username, updated_ts, last_msg_id, remote_updated_at FROM chats WHERE chat_id=?",
                 (str(chat_id),),
@@ -533,13 +548,25 @@ class Store:
 
     def chat_short_id(self, chat_id: str) -> int:
         cid = str(chat_id)
-        with self._lock, self._conn() as conn:
-            conn.execute("INSERT OR IGNORE INTO chat_short_ids(chat_id) VALUES(?)", (cid,))
+        with self._lock:
+            cached = self._chat_short_cache.get(cid)
+            if cached is not None:
+                self._chat_short_cache.move_to_end(cid)
+                return cached
+            conn = self._ensure_conn()
             row = conn.execute("SELECT short_id FROM chat_short_ids WHERE chat_id=?", (cid,)).fetchone()
-        return int(row["short_id"])
+            if row is None:
+                with self._tx() as tx_conn:
+                    tx_conn.execute("INSERT OR IGNORE INTO chat_short_ids(chat_id) VALUES(?)", (cid,))
+                    row = tx_conn.execute("SELECT short_id FROM chat_short_ids WHERE chat_id=?", (cid,)).fetchone()
+            sid = int(row["short_id"])
+            self._chat_short_cache[cid] = sid
+            if len(self._chat_short_cache) > self._chat_short_cache_max:
+                self._chat_short_cache.popitem(last=False)
+            return sid
 
     def chat_id_by_short(self, short_id: int) -> str | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT chat_id FROM chat_short_ids WHERE short_id=?", (int(short_id),)).fetchone()
         return row["chat_id"] if row else None
 
@@ -568,7 +595,7 @@ class Store:
                 " created_ts = CASE WHEN order_short_ids.created_ts > 0"
                 " THEN order_short_ids.created_ts ELSE excluded.created_ts END,"
             )
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO order_short_ids("
                 " order_id, buyer_id, buyer_username, chat_id, title, amount, price, display_id, created_ts, status"
@@ -602,7 +629,7 @@ class Store:
     def order_period_stats(self, today_ts: int, week_ts: int) -> dict[str, int | float]:
         t_ts = int(today_ts)
         w_ts = int(week_ts)
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute(
                 "SELECT"
                 " COALESCE(SUM(CASE WHEN COALESCE(NULLIF(o.created_ts, 0), s.seen_ts, 0) >= ? THEN 1 ELSE 0 END), 0) AS today_orders,"
@@ -624,13 +651,13 @@ class Store:
         }
 
     def order_meta_by_short(self, short_id: int) -> dict | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT * FROM order_short_ids WHERE short_id=?", (int(short_id),)).fetchone()
         return dict(row) if row else None
 
     # --------------------------------------------------- связи TG <-> SV чатов
     def save_tg_msg_link(self, tg_chat_id: int, tg_msg_id: int, sv_chat_id: str) -> None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO tg_msg_links(tg_chat_id, tg_msg_id, sv_chat_id, created_ts) VALUES(?,?,?,?)",
                 (int(tg_chat_id), int(tg_msg_id), str(sv_chat_id), int(time.time())),
@@ -638,14 +665,17 @@ class Store:
             self._tg_link_writes += 1
             if self._tg_link_writes >= 100:
                 self._tg_link_writes = 0
-                conn.execute(
-                    "DELETE FROM tg_msg_links WHERE rowid NOT IN ("
-                    " SELECT rowid FROM tg_msg_links ORDER BY created_ts DESC, rowid DESC LIMIT 1000"
-                    ")"
-                )
+                cutoff = conn.execute(
+                    "SELECT created_ts FROM tg_msg_links ORDER BY created_ts DESC LIMIT 1 OFFSET 1000"
+                ).fetchone()
+                if cutoff is not None:
+                    conn.execute(
+                        "DELETE FROM tg_msg_links WHERE created_ts < ?",
+                        (cutoff["created_ts"],),
+                    )
 
     def get_tg_msg_chat(self, tg_chat_id: int, tg_msg_id: int) -> str | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute(
                 "SELECT sv_chat_id FROM tg_msg_links WHERE tg_chat_id=? AND tg_msg_id=?",
                 (int(tg_chat_id), int(tg_msg_id)),
@@ -654,7 +684,7 @@ class Store:
 
     # ------------------------------------------------------------ приветствия
     def get_greeting_ts(self, buyer_key: str) -> int:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute(
                 "SELECT last_sent_ts FROM greeting_log WHERE buyer_key=?",
                 (str(buyer_key),),
@@ -663,7 +693,7 @@ class Store:
 
     def record_greeting(self, buyer_key: str, chat_id: str, ts: int | None = None) -> None:
         sent_ts = int(time.time()) if ts is None else int(ts)
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO greeting_log(buyer_key, chat_id, last_sent_ts) VALUES(?,?,?)"
                 " ON CONFLICT(buyer_key) DO UPDATE SET chat_id=excluded.chat_id, last_sent_ts=excluded.last_sent_ts",
@@ -675,7 +705,7 @@ class Store:
         trig = str(trigger).strip()
         mode = "contains" if str(match_mode).strip().lower() == "contains" else "exact"
         now_ts = int(time.time())
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO auto_response_rules(trigger, response, match_mode, created_ts) VALUES(?,?,?,?)"
                 " ON CONFLICT(trigger) DO UPDATE SET response=excluded.response,"
@@ -689,12 +719,12 @@ class Store:
         return int(row["id"])
 
     def delete_auto_rule(self, rule_id: int) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute("DELETE FROM auto_response_rules WHERE id=?", (int(rule_id),))
             return cur.rowcount > 0
 
     def list_auto_rules(self) -> list[dict]:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
                 "SELECT id, trigger, response, match_mode, created_ts FROM auto_response_rules ORDER BY id ASC"
             ).fetchall()
@@ -708,7 +738,7 @@ class Store:
             if not clean_uname:
                 return
             bid = f"uname:{clean_uname.lower()}"
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO blacklist(buyer_id, username, reason, created_ts) VALUES(?,?,?,?)"
                 " ON CONFLICT(buyer_id) DO UPDATE SET username=excluded.username,"
@@ -722,7 +752,7 @@ class Store:
             return False
         clean_uname = ident.lstrip("@")
         synth_key = f"uname:{clean_uname.lower()}"
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute(
                 "DELETE FROM blacklist WHERE buyer_id=? OR buyer_id=? OR (username != '' AND (lower(username)=lower(?) OR lower(username)=lower(?)))",
                 (ident, synth_key, ident, clean_uname),
@@ -730,7 +760,7 @@ class Store:
             return cur.rowcount > 0
 
     def blacklist_list(self) -> list[dict]:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
                 "SELECT buyer_id, username, reason, created_ts FROM blacklist ORDER BY created_ts DESC"
             ).fetchall()
@@ -741,7 +771,7 @@ class Store:
         uname = str(username or "").strip().lstrip("@")
         if not bid and not uname:
             return False
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             if bid and uname:
                 row = conn.execute(
                     "SELECT 1 FROM blacklist WHERE buyer_id=? OR (username != '' AND lower(username)=lower(?)) LIMIT 1",
@@ -758,23 +788,23 @@ class Store:
 
     # -------------------------------------------------------------------- kv
     def has(self, key: str) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT 1 FROM kv WHERE key=?", (key,)).fetchone()
         return row is not None
 
     def get(self, key: str, default: str = "") -> str:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
         return row["value"] if row else default
 
     def set(self, key: str, value: str) -> None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                          (key, str(value)))
 
     # -------------------------------------------------- комиссии категорий
     def get_commission(self, category_id: int) -> dict | None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM category_commissions WHERE category_id=?",
                 (int(category_id),),
@@ -791,7 +821,7 @@ class Store:
         sample_buyer_kopeks: int = 0,
         source: str = "auto_readback",
     ) -> None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO category_commissions("
                 " category_id, buyer_markup_pct, seller_fee_pct, fee_mode,"
@@ -819,12 +849,12 @@ class Store:
             )
 
     def list_commissions(self) -> list[dict]:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
                 "SELECT * FROM category_commissions ORDER BY category_id ASC"
             ).fetchall()
         return [dict(r) for r in rows]
 
     def delete_commission(self, category_id: int) -> None:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute("DELETE FROM category_commissions WHERE category_id=?", (int(category_id),))

@@ -199,6 +199,26 @@ class LotsScreensMixin:
 
     def _handle_lots_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
         if data == "sc:offers":
+            with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                has_cached_offers = bool(self._offers_cache)
+            if has_cached_offers:
+                text, kb = self.offers_text_and_kb(page=0, refresh=False, fetch=False)
+                with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                    total = len(self._offers_cache)
+                    active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="reseller",
+                    title="Лоты",
+                    badge_text=f"{active_cnt} активных из {total}",
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=call.id,
+                )
+                return True
+
             def _work_offers() -> None:
                 text, kb = self.offers_text_and_kb(page=0, refresh=False, fetch=True)
                 with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
@@ -373,46 +393,56 @@ class LotsScreensMixin:
             return True
 
         if data == "sc:bump":
-            self._safe_answer(call.id, "Поднимаем лоты…")
-            animator = ProgressAnimator(
-                self.bot,
-                cid,
-                mid,
-                "Поднимаем лоты…",
-                msg=call.message,
-            )
-            animator.update("Поднимаем лоты на Starvell", force=True)
-            try:
-                res = self.do_bump(progress=animator)
-                text, kb = self.offers_text_and_kb(page=self._offers_page, refresh=False, fetch=False)
-                with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
-                    total = len(self._offers_cache)
-                    active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
-                status_line = _esc(_trim_text(res, 160))
-                self._send_section_card(
-                    cid,
-                    f"{status_line}\n\n{text}",
-                    kb,
-                    bg_theme="reseller",
-                    title="Лоты",
-                    badge_text=f"{active_cnt} активных из {total}",
-                    msg=animator.msg,
-                    msg_id=animator.msg_id,
-                )
-            except Exception as exc:
-                log.warning("sc:bump err: %s", exc)
-                from telebot.types import InlineKeyboardMarkup
-
-                err_kb = InlineKeyboardMarkup(row_width=1)
-                err_kb.add(_btn("◀ Назад", "sc:offers"))
-                safe_edit_text(
+            def _work_bump() -> None:
+                animator = ProgressAnimator(
                     self.bot,
                     cid,
-                    f"⚠️ <b>Не удалось поднять лоты</b>\n\n{_esc(format_user_error(exc))}",
-                    reply_markup=err_kb,
-                    msg=animator.msg,
-                    msg_id=animator.msg_id,
+                    mid,
+                    "Поднимаем лоты…",
+                    msg=call.message,
                 )
+                animator.update("Поднимаем лоты на Starvell", force=True)
+                try:
+                    res = self.do_bump(progress=animator)
+                    text, kb = self.offers_text_and_kb(page=self._offers_page, refresh=False, fetch=False)
+                    with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                        total = len(self._offers_cache)
+                        active_cnt = sum(1 for o in self._offers_cache if o.get("isActive"))
+                    status_line = _esc(_trim_text(res, 160))
+                    self._send_section_card(
+                        cid,
+                        f"{status_line}\n\n{text}",
+                        kb,
+                        bg_theme="reseller",
+                        title="Лоты",
+                        badge_text=f"{active_cnt} активных из {total}",
+                        msg=animator.msg,
+                        msg_id=animator.msg_id,
+                    )
+                except Exception as exc:
+                    log.warning("sc:bump err: %s", exc)
+                    from telebot.types import InlineKeyboardMarkup
+
+                    err_kb = InlineKeyboardMarkup(row_width=1)
+                    err_kb.add(_btn("◀ Назад", "sc:offers"))
+                    safe_edit_text(
+                        self.bot,
+                        cid,
+                        f"⚠️ <b>Не удалось поднять лоты</b>\n\n{_esc(format_user_error(exc))}",
+                        reply_markup=err_kb,
+                        msg=animator.msg,
+                        msg_id=animator.msg_id,
+                    )
+
+            self._submit_ui_task(
+                cid,
+                "bump",
+                _work_bump,
+                call_id=call.id,
+                answer_text="Поднимаем лоты…",
+                msg=call.message,
+                msg_id=mid,
+            )
             return True
 
         if data == "sc:fees":

@@ -8,6 +8,7 @@ import logging
 import re
 import sys
 import threading
+import time
 from collections import OrderedDict
 from types import SimpleNamespace
 from typing import Any, Sequence
@@ -112,6 +113,93 @@ _TG_RICH_SESSION: Any = None
 _TG_FILE_ID_CACHE_LOCK = threading.RLock()
 _TG_FILE_ID_CACHE_MAX = 128
 _TG_FILE_ID_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+_RICH_API_UNSUPPORTED_LOCK = threading.RLock()
+_RICH_API_UNSUPPORTED_MAX = 32
+_RICH_API_UNSUPPORTED_TTL_SEC = 6.0 * 3600.0
+_RICH_API_UNSUPPORTED_UNTIL: dict[str, float] = {}
+
+
+def _is_rich_api_unsupported(token: str) -> bool:
+    if not token:
+        return False
+    now = time.monotonic()
+    with _RICH_API_UNSUPPORTED_LOCK:
+        until = _RICH_API_UNSUPPORTED_UNTIL.get(token)
+        if until is None:
+            return False
+        if now < until:
+            return True
+        _RICH_API_UNSUPPORTED_UNTIL.pop(token, None)
+        return False
+
+
+def _mark_rich_api_unsupported(token: str, ttl_sec: float = _RICH_API_UNSUPPORTED_TTL_SEC) -> None:
+    if not token:
+        return
+    now = time.monotonic()
+    until = now + max(1.0, float(ttl_sec))
+    with _RICH_API_UNSUPPORTED_LOCK:
+        _RICH_API_UNSUPPORTED_UNTIL[token] = until
+        if len(_RICH_API_UNSUPPORTED_UNTIL) > _RICH_API_UNSUPPORTED_MAX:
+            expired = [k for k, v in _RICH_API_UNSUPPORTED_UNTIL.items() if v <= now]
+            for k in expired:
+                _RICH_API_UNSUPPORTED_UNTIL.pop(k, None)
+            while len(_RICH_API_UNSUPPORTED_UNTIL) > _RICH_API_UNSUPPORTED_MAX:
+                oldest_key = next(iter(_RICH_API_UNSUPPORTED_UNTIL))
+                _RICH_API_UNSUPPORTED_UNTIL.pop(oldest_key, None)
+
+
+def _is_rich_unsupported_error(err_desc: str, *, method: str = "") -> bool:
+    low = (err_desc or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in ("sendrichmessage", "rich_message")):
+        return True
+    if any(
+        tok in low
+        for tok in (
+            "message is not modified",
+            "message to edit not found",
+            "message can't be edited",
+            "chat not found",
+            "user not found",
+            "too many requests",
+            "retry after",
+            "flood",
+        )
+    ) or bool(re.search(r"(?<![a-z])message not found", low)):
+        return False
+    if low in ("not found", "http 404", "http 405", "method not allowed"):
+        return True
+    if any(
+        tok in low
+        for tok in (
+            "not found: method",
+            "method not found",
+            "unknown method",
+            "method not allowed",
+            "unsupported method",
+            "rich_message",
+            "sendrichmessage",
+            "message text is empty",
+            "text is empty",
+            'field "text"',
+            'parameter "text"',
+            "required parameter",
+            "unknown field",
+            "unsupported field",
+            "unexpected field",
+            "http 404",
+            "http 405",
+        )
+    ):
+        return True
+    if method == "sendRichMessage" and (
+        "bad request" in low and ("not found" in low or "unsupported" in low or "invalid method" in low)
+    ):
+        return True
+    return False
 
 
 def _tg_file_id_key(bot: Any, photo_bytes: bytes | None) -> tuple[str, str] | None:
@@ -683,7 +771,7 @@ def send_rich_card(
 ) -> Any:
     """Отправляет Telegram Bot API 10.2+ Rich Message с авто-fallback на legacy photo/text."""
     token = _get_real_bot_token(bot)
-    if token is not None:
+    if token is not None and not _is_rich_api_unsupported(token):
         fid_key = _tg_file_id_key(bot, photo_bytes)
         cached_fid = _tg_file_id_get(fid_key)
         rich_msg = _build_rich_message_payload(rich_html, photo_bytes, cached_file_id=cached_fid)
@@ -725,6 +813,8 @@ def send_rich_card(
                 parsed = _parse_tg_message_result(result, chat_id)
                 _remember_msg_kind(chat_id, getattr(parsed, "message_id", None), "rich")
                 return parsed
+            if _is_rich_unsupported_error(err_desc, method="sendRichMessage"):
+                _mark_rich_api_unsupported(token)
             log.warning(
                 "sendRichMessage fallback to legacy HTML: %s",
                 _redact_secrets(str(err_desc).replace(token, "***")),
@@ -768,7 +858,7 @@ def edit_rich_card(
         )
 
     token = _get_real_bot_token(bot)
-    if token is not None:
+    if token is not None and not _is_rich_api_unsupported(token):
         fid_key = _tg_file_id_key(bot, photo_bytes)
         cached_fid = _tg_file_id_get(fid_key)
         rich_msg = _build_rich_message_payload(rich_html, photo_bytes, cached_file_id=cached_fid)
@@ -823,6 +913,8 @@ def edit_rich_card(
                     _tg_file_id_set(fid_key, _extract_tg_file_id(result))
                 _remember_msg_kind(chat_id, message_id, "rich")
                 return _parse_tg_message_result(result, chat_id)
+            if _is_rich_unsupported_error(err_desc, method="editMessageText"):
+                _mark_rich_api_unsupported(token)
             log.debug(
                 "editMessageText(rich) fallback: %s",
                 _redact_secrets(str(err_desc).replace(token, "***")),
@@ -857,13 +949,12 @@ def edit_rich_card(
     except Exception as exc:
         raw_exc = str(exc).replace(token, "***") if token else str(exc)
         log.debug("edit_rich_card legacy edit fallback failed, sending fresh card: %s", _redact_secrets(raw_exc))
-        return send_rich_card(
+        return _fallback_send_plain(
             bot,
             chat_id,
-            rich_html,
+            plain,
             reply_markup=reply_markup,
             photo_bytes=photo_bytes,
-            fallback_html=fallback_html,
         )
 
 

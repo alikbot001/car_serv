@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import random
+import threading
 import time
 from typing import Any
 from urllib.parse import quote
@@ -113,21 +114,71 @@ class SellerAPI:
             raise RuntimeError("Не задан ключ: STARVELL_API_KEY или аргумент api_key")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        if session is not None:
-            self.session = session
-        else:
-            self.session = requests.Session()
-            adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-            self.session.mount("https://", adapter)
-            self.session.mount("http://", adapter)
+        self._tls = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[int, requests.Session] = {}
+        self._custom_session: requests.Session | None = session
+        if session is None:
+            self._tls.session = self._create_session()
         self.max_retries = max_retries
 
+    def _create_session(self) -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        tid = threading.get_ident()
+        stale_sessions: list[requests.Session] = []
+        with self._sessions_lock:
+            live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+            old_same = self._sessions.get(tid)
+            if old_same is not None and old_same is not sess:
+                stale_sessions.append(old_same)
+            self._sessions[tid] = sess
+            dead_tids = [k for k in self._sessions if k != tid and k not in live_tids]
+            for dead_tid in dead_tids:
+                dead_sess = self._sessions.pop(dead_tid, None)
+                if dead_sess is not None:
+                    stale_sessions.append(dead_sess)
+        for dead_sess in stale_sessions:
+            try:
+                dead_sess.close()
+            except Exception:
+                pass
+        return sess
+
+    def _get_session(self) -> requests.Session:
+        custom = self._custom_session
+        if custom is not None:
+            return custom
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = self._create_session()
+            self._tls.session = sess
+        return sess
+
+    @property
+    def session(self) -> requests.Session:
+        return self._get_session()
+
+    @session.setter
+    def session(self, value: requests.Session | None) -> None:
+        self._custom_session = value
+
     def close(self) -> None:
-        """Закрывает HTTP-сессию и освобождает пул соединений."""
-        try:
-            self.session.close()
-        except Exception:
-            pass
+        """Закрывает все HTTP-сессии и освобождает пулы соединений."""
+        with self._sessions_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        custom = self._custom_session
+        if custom is not None and custom not in sessions:
+            sessions.append(custom)
+        self._tls = threading.local()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> SellerAPI:
         return self
@@ -135,14 +186,25 @@ class SellerAPI:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def _request_timeout(self) -> tuple[float, float] | Any:
-        if isinstance(self.timeout, (int, float)) and not isinstance(self.timeout, bool):
-            read_t = max(1.0, float(self.timeout))
+    def _request_timeout(self, timeout_override: Any = None) -> tuple[float, float] | Any:
+        raw = self.timeout if timeout_override is None else timeout_override
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            read_t = max(1.0, float(raw))
             return (min(5.0, read_t), read_t)
-        return self.timeout
+        return raw
 
     # ------------------------------------------------------------------ ядро
-    def request(self, method: str, path: str, *, body=None, params=None, files=None):
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body=None,
+        params=None,
+        files=None,
+        timeout: float | tuple[float, float] | None = None,
+        max_retries: int | None = None,
+    ):
         url = self.base_url + path
         headers = {"X-Api-Key": self.api_key, "Accept": "application/json"}
         if files is None and body is not None:
@@ -150,13 +212,15 @@ class SellerAPI:
 
         method_upper = method.upper()
         is_retryable_transient = method_upper in ("GET", "HEAD", "OPTIONS") or path in _RETRYABLE_POST_PATHS
-        req_timeout = self._request_timeout()
+        req_timeout = self._request_timeout(timeout)
+        effective_retries = self.max_retries if max_retries is None else max(0, int(max_retries))
+        http_session = self._get_session()
 
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(effective_retries + 1):
             if attempt > 0 and files is not None:
                 _rewind_files(files)
             try:
-                resp = self.session.request(
+                resp = http_session.request(
                     method,
                     url,
                     json=body if files is None else None,
@@ -167,7 +231,7 @@ class SellerAPI:
                     timeout=req_timeout,
                 )
             except requests.RequestException as exc:
-                if is_retryable_transient and attempt < self.max_retries:
+                if is_retryable_transient and attempt < effective_retries:
                     wait = min(30.0, 2.0 ** (attempt + 1)) + random.uniform(0.0, 0.5)
                     log.warning("%s %s: сетевая ошибка %s, повтор через %.2fs", method, path, type(exc).__name__, wait)
                     time.sleep(wait)
@@ -214,16 +278,24 @@ class SellerAPI:
                 else (int(parsed_retry_after) if parsed_retry_after is not None else None)
             )
 
-            if resp.status_code == 429 and attempt < self.max_retries:
+            if resp.status_code == 429 and attempt < effective_retries:
                 base_wait = parsed_retry_after if parsed_retry_after is not None else min(30.0, 2.0 ** (attempt + 1))
                 wait = base_wait + random.uniform(0.0, 0.5)
                 log.warning("%s %s: 429 %s, ждём %.2fs", method, path, code, wait)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
                 time.sleep(wait)
                 continue
 
-            if resp.status_code in (502, 503, 504) and is_retryable_transient and attempt < self.max_retries:
+            if resp.status_code in (502, 503, 504) and is_retryable_transient and attempt < effective_retries:
                 wait = min(30.0, 2.0 ** (attempt + 1)) + random.uniform(0.0, 0.5)
                 log.warning("%s %s: %s %s, повтор через %.2fs", method, path, resp.status_code, code, wait)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
                 time.sleep(wait)
                 continue
 

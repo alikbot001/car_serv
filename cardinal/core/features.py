@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+from collections import OrderedDict
 import threading
 import time
 from typing import Any
@@ -141,9 +142,11 @@ class FeatureEngine:
     def __init__(self, cardinal: Any):
         self.cardinal = cardinal
         self._err_lock = threading.Lock()
-        self._err_last_ts: dict[tuple[str, str], float] = {}
+        self._err_last_ts: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._err_last_ts_max: int = 256
         self._order_chat_lock = threading.Lock()
-        self._recent_order_chats: dict[str, float] = {}
+        self._recent_order_chats: OrderedDict[str, float] = OrderedDict()
+        self._recent_order_chats_max: int = 512
 
     def mark_chat_order_active(self, chat_id: str, ttl_sec: float = 1800.0) -> None:
         key = str(chat_id or "").strip()
@@ -152,11 +155,10 @@ class FeatureEngine:
         now = time.monotonic()
         expires_at = now + max(0.0, float(ttl_sec))
         with self._order_chat_lock:
-            if len(self._recent_order_chats) > 512:
-                expired = [k for k, exp in self._recent_order_chats.items() if exp <= now]
-                for k in expired:
-                    self._recent_order_chats.pop(k, None)
             self._recent_order_chats[key] = expires_at
+            self._recent_order_chats.move_to_end(key)
+            while len(self._recent_order_chats) > self._recent_order_chats_max:
+                self._recent_order_chats.popitem(last=False)
 
     def is_chat_order_active(self, chat_id: str) -> bool:
         key = str(chat_id or "").strip()
@@ -496,14 +498,13 @@ class FeatureEngine:
         key = (str(source), err_kind)
         now = time.monotonic()
         with self._err_lock:
-            if len(self._err_last_ts) > 256:
-                expired = [k for k, ts in self._err_last_ts.items() if now - ts >= 60.0]
-                for k in expired:
-                    self._err_last_ts.pop(k, None)
             last = self._err_last_ts.get(key)
             if last is not None and now - last < 60.0:
                 return
             self._err_last_ts[key] = now
+            self._err_last_ts.move_to_end(key)
+            while len(self._err_last_ts) > self._err_last_ts_max:
+                self._err_last_ts.popitem(last=False)
 
         src_esc = html.escape(redact_secrets(str(source)))
         raw_msg = f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException) else str(exc)

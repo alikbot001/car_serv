@@ -38,6 +38,10 @@ CATEGORY_CACHE_TTL = 1800.0
 CATEGORY_NOT_FOUND_TTL = 300.0
 GAMES_CACHE_TTL = 1800.0
 DETAILED_OFFERS_CACHE_TTL = 30.0
+ME_CACHE_TTL = 120.0
+OFFER_CACHE_TTL = 180.0
+MY_OFFERS_CACHE_TTL = 20.0
+WALLET_HOLDS_CACHE_TTL = 30.0
 
 BRIEF_DESCRIPTION_MAX = 100
 DESCRIPTION_MAX = 2500
@@ -1179,18 +1183,17 @@ class StarvellWeb:
         self.base_url = BASE_URL
         self.api_base = API_URL
         self.timeout = timeout
-        self.http = requests.Session()
-        adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-        self.http.mount("https://", adapter)
-        self.http.mount("http://", adapter)
-        self.http.headers.update({
+        self._base_headers: dict[str, str] = {
             "User-Agent": UA,
             "Origin": BASE_URL,
             "Referer": BASE_URL + "/account/lots",
             "Accept": "application/json, text/plain, */*",
-        })
-        self.http.cookies.set("session", self.session_cookie, domain="starvell.com", secure=True)
-        self.http.cookies.set("sid", self.sid_cookie, domain="starvell.com", secure=True)
+        }
+        self._tls = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[int, requests.Session] = {}
+        self._http_override: requests.Session | None = None
+        self._tls.session = self._create_session()
         self._lock = threading.Lock()
         self._http_lock = threading.RLock()
         self._category_cache: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -1203,8 +1206,61 @@ class StarvellWeb:
         self._detailed_offers_cache: OrderedDict[tuple[int, tuple[str, ...]], tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._detailed_offers_cache_max: int = 128
         self._detailed_offers_version: int = 0
+        self._me_cache: tuple[float, dict[str, Any]] | None = None
+        self._offer_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._offer_cache_max: int = 256
+        self._my_offers_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._my_offers_cache_max: int = 16
+        self._my_offers_version: int = 0
+        self._wallet_holds_cache: tuple[float, dict[str, Any]] | None = None
         with _PRICE_DECIMALS_LOCK:
             self._category_price_max_decimals: dict[int, int] = dict(CATEGORY_PRICE_MAX_DECIMALS)
+
+    def _create_session(self) -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=6, pool_maxsize=6)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update(self._base_headers)
+        sess.cookies.set("session", self.session_cookie, domain="starvell.com", secure=True)
+        sess.cookies.set("sid", self.sid_cookie, domain="starvell.com", secure=True)
+        tid = threading.get_ident()
+        stale_sessions: list[requests.Session] = []
+        with self._sessions_lock:
+            live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+            old_same = self._sessions.get(tid)
+            if old_same is not None and old_same is not sess:
+                stale_sessions.append(old_same)
+            self._sessions[tid] = sess
+            dead_tids = [k for k in self._sessions if k != tid and k not in live_tids]
+            for dead_tid in dead_tids:
+                dead_sess = self._sessions.pop(dead_tid, None)
+                if dead_sess is not None:
+                    stale_sessions.append(dead_sess)
+        for dead_sess in stale_sessions:
+            try:
+                dead_sess.close()
+            except Exception:
+                pass
+        return sess
+
+    def _get_http(self) -> requests.Session:
+        override = self._http_override
+        if override is not None:
+            return override
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = self._create_session()
+            self._tls.session = sess
+        return sess
+
+    @property
+    def http(self) -> requests.Session:
+        return self._get_http()
+
+    @http.setter
+    def http(self, value: requests.Session | None) -> None:
+        self._http_override = value
 
     @staticmethod
     def _lru_put(cache: dict[Any, Any], key: Any, value: Any, max_size: int) -> None:
@@ -1218,20 +1274,25 @@ class StarvellWeb:
                 cache.pop(next(iter(cache)), None)
 
     def _http_get(self, url: str, **kwargs: Any) -> requests.Response:
-        with self._http_lock:
-            return self.http.get(url, **kwargs)
+        return self._get_http().get(url, **kwargs)
 
     def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
-        with self._http_lock:
-            return self.http.post(url, **kwargs)
+        return self._get_http().post(url, **kwargs)
 
     def close(self) -> None:
-        """Закрывает HTTP-сессию и освобождает пул соединений."""
-        try:
-            with self._http_lock:
-                self.http.close()
-        except Exception:
-            pass
+        """Закрывает все HTTP-сессии и освобождает пулы соединений."""
+        with self._sessions_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        override = self._http_override
+        if override is not None and override not in sessions:
+            sessions.append(override)
+        self._tls = threading.local()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> StarvellWeb:
         return self
@@ -1256,25 +1317,41 @@ class StarvellWeb:
         if cid is None:
             return None
         with _PRICE_DECIMALS_LOCK:
-            if cid in CATEGORY_PRICE_MAX_DECIMALS:
-                mod_val = CATEGORY_PRICE_MAX_DECIMALS[cid]
-                with self._lock:
-                    self._category_price_max_decimals[cid] = mod_val
-                return mod_val
+            found = cid in CATEGORY_PRICE_MAX_DECIMALS
+            mod_val = CATEGORY_PRICE_MAX_DECIMALS[cid] if found else None
+        if found and mod_val is not None:
+            with self._lock:
+                self._category_price_max_decimals[cid] = mod_val
+            return mod_val
         with self._lock:
             self._category_price_max_decimals.pop(cid, None)
         return None
 
-    def invalidate_offers_cache(self, category_id: int | None = None) -> None:
-        """Инвалидирует кеш детализированных лотов и увеличивает монотонную версию (защита от TOCTOU)."""
+    def invalidate_offers_cache(
+        self,
+        category_id: int | None = None,
+        public_id: str | None = None,
+    ) -> None:
+        """Инвалидирует кеши лотов и увеличивает монотонные версии (защита от TOCTOU)."""
         with self._lock:
             self._detailed_offers_version += 1
+            self._my_offers_version += 1
+            self._my_offers_cache.clear()
             if category_id is None:
                 self._detailed_offers_cache.clear()
             else:
                 cid = int(category_id)
                 for key in [k for k in self._detailed_offers_cache if k[0] == cid]:
                     self._detailed_offers_cache.pop(key, None)
+            if public_id is not None:
+                self._offer_cache.pop(str(public_id).strip(), None)
+            elif category_id is None:
+                self._offer_cache.clear()
+            else:
+                cid = int(category_id)
+                for pid_key, (_, cached_offer) in list(self._offer_cache.items()):
+                    if cached_offer.get("categoryId") == cid:
+                        self._offer_cache.pop(pid_key, None)
 
     def _invalidate_detailed_offers_cache(self, category_id: int | None = None) -> None:
         self.invalidate_offers_cache(category_id)
@@ -1316,11 +1393,19 @@ class StarvellWeb:
                     wait = parsed_wait
                 else:
                     wait = min(30.0, 2.0 ** (attempt + 1)) + random.uniform(0.0, 0.5)
+                try:
+                    r.close()
+                except Exception:
+                    pass
                 time.sleep(wait)
                 continue
 
             if r.status_code in (502, 503, 504) and retry_transient and attempt < max_retries:
                 wait = min(30.0, 2.0 ** (attempt + 1)) + random.uniform(0.0, 0.5)
+                try:
+                    r.close()
+                except Exception:
+                    pass
                 time.sleep(wait)
                 continue
 
@@ -1437,7 +1522,15 @@ class StarvellWeb:
                 code=StarvellErrorCode.AUTH_EXPIRED if is_login else StarvellErrorCode.TRANSIENT,
             ) from exc
 
-    def me(self) -> dict[str, Any]:
+    def me(self, force: bool = False) -> dict[str, Any]:
+        if not force:
+            now = time.monotonic()
+            cached_user: dict[str, Any] | None = None
+            with self._lock:
+                if self._me_cache is not None and (now - self._me_cache[0]) < ME_CACHE_TTL:
+                    cached_user = self._me_cache[1]
+            if cached_user is not None:
+                return copy.deepcopy(cached_user)
         pp = self._next_data("/")
         user = pp.get("user")
         if not user:
@@ -1446,6 +1539,9 @@ class StarvellWeb:
                 status=401,
                 code=StarvellErrorCode.AUTH_EXPIRED,
             )
+        stored = copy.deepcopy(user)
+        with self._lock:
+            self._me_cache = (time.monotonic(), stored)
         return user
 
     def _fetch_ledger_transactions_page(
@@ -1458,7 +1554,11 @@ class StarvellWeb:
         payload: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
         if cursor:
             payload["cursor"] = str(cursor)
-        resp = self._http_post(f"{API_URL}/ledger/transactions/list", json=payload)
+        resp = self._http_post(
+            f"{API_URL}/ledger/transactions/list",
+            json=payload,
+            timeout=self._request_timeout(),
+        )
         if getattr(resp, "status_code", 0) != 200:
             raise StarvellWebError(
                 f"HTTP {getattr(resp, 'status_code', 0)} при загрузке транзакций кошелька",
@@ -1474,7 +1574,7 @@ class StarvellWeb:
         next_cursor = str(raw_next).strip() if isinstance(raw_next, str) and raw_next.strip() else None
         return items, next_cursor
 
-    def get_wallet_holds(self, *, max_pages: int = 15) -> dict[str, Any]:
+    def get_wallet_holds(self, *, max_pages: int = 15, force: bool = False) -> dict[str, Any]:
         """Загружает GET /wallet + догружает все страницы через /api/ledger/transactions/list.
 
         Raises:
@@ -1483,6 +1583,21 @@ class StarvellWeb:
             StarvellWebError(code=TRANSIENT): при сетевой ошибке, 429/5xx, отсутствии __NEXT_DATA__
                 или невалидном JSON/схеме.
         """
+        if not force:
+            now = time.monotonic()
+            cached_holds: dict[str, Any] | None = None
+            with self._lock:
+                if self._wallet_holds_cache is not None and (now - self._wallet_holds_cache[0]) < WALLET_HOLDS_CACHE_TTL:
+                    cached_holds = self._wallet_holds_cache[1]
+            if cached_holds is not None:
+                return copy.deepcopy(cached_holds)
+
+        def _store_holds(result: dict[str, Any]) -> dict[str, Any]:
+            stored = copy.deepcopy(result)
+            with self._lock:
+                self._wallet_holds_cache = (time.monotonic(), stored)
+            return result
+
         pp = self._next_data("/wallet", max_retries=1)
         if "user" in pp and pp.get("user") is None:
             raise StarvellWebError(
@@ -1505,12 +1620,12 @@ class StarvellWeb:
 
         raw_tx = pp.get("transactions")
         if not isinstance(raw_tx, dict):
-            return parse_wallet_holds(pp)
+            return _store_holds(parse_wallet_holds(pp))
 
         raw_first = raw_tx.get("items")
         next_cursor = raw_tx.get("nextCursor")
         if not isinstance(raw_first, list) or not isinstance(next_cursor, str) or not next_cursor.strip():
-            return parse_wallet_holds(pp)
+            return _store_holds(parse_wallet_holds(pp))
 
         # Определяем server_now_ts для отсечки слишком старых страниц (> 7 суток без активных холдов)
         srv_now = time.time()
@@ -1595,7 +1710,7 @@ class StarvellWeb:
 
         merged_pp = dict(pp)
         merged_pp["transactions"] = {"items": merged}
-        return parse_wallet_holds(merged_pp)
+        return _store_holds(parse_wallet_holds(merged_pp))
 
     def get_avatar_url(self, user: dict[str, Any] | None = None) -> str:
         profile = user if isinstance(user, dict) else self.me()
@@ -1610,11 +1725,20 @@ class StarvellWeb:
         url = resolve_avatar_url(raw_avatar)
         if not url:
             return None
-        with self._http_lock:
-            return fetch_avatar_image(url, session=self.http, timeout=timeout)
+        return fetch_avatar_image(url, session=self._get_http(), timeout=timeout)
 
-    def get_offer(self, public_id: str) -> dict[str, Any]:
+    def get_offer(self, public_id: str, force: bool = False) -> dict[str, Any]:
         pid = _validate_public_id(public_id)
+        if not force:
+            now = time.monotonic()
+            cached_offer: dict[str, Any] | None = None
+            with self._lock:
+                cached = self._offer_cache.get(pid)
+                if cached is not None and (now - cached[0]) < OFFER_CACHE_TTL:
+                    self._offer_cache.move_to_end(pid)
+                    cached_offer = cached[1]
+            if cached_offer is not None:
+                return copy.deepcopy(cached_offer)
         pp = self._next_data(f"/offers/{pid}")
         offer = pp.get("offer")
         if not isinstance(offer, dict):
@@ -1629,7 +1753,7 @@ class StarvellWeb:
         raw_num_attrs = offer.get("numericAttributes") or []
         numeric_attributes = [a for a in raw_num_attrs if isinstance(a, dict)] if isinstance(raw_num_attrs, list) else []
         descriptions = offer.get("descriptions") if isinstance(offer.get("descriptions"), dict) else {}
-        return {
+        result = {
             "publicId": str(offer.get("publicId") or pid),
             "categoryId": _coerce_int_or_none(raw_cat_id),
             "subCategoryId": _coerce_int_or_none(raw_sub_id),
@@ -1646,13 +1770,20 @@ class StarvellWeb:
             "descriptions": descriptions,
             "raw": offer,
         }
+        stored = copy.deepcopy(result)
+        with self._lock:
+            self._lru_put(self._offer_cache, pid, (time.monotonic(), stored), self._offer_cache_max)
+        return result
 
     def list_games(self, force: bool = False) -> list[dict[str, Any]]:
         if not force:
             now = time.monotonic()
+            cached_games: list[dict[str, Any]] | None = None
             with self._lock:
                 if self._games_cache is not None and (now - self._games_cache[0]) < GAMES_CACHE_TTL:
-                    return copy.deepcopy(self._games_cache[1])
+                    cached_games = self._games_cache[1]
+            if cached_games is not None:
+                return copy.deepcopy(cached_games)
         pp = self._next_data("/")
         out: list[dict[str, Any]] = []
         for grp in pp.get("gamesByType") or []:
@@ -1664,8 +1795,9 @@ class StarvellWeb:
                     "slug": item.get("slug", ""),
                     "type": gtype,
                 })
+        stored = copy.deepcopy(out)
         with self._lock:
-            self._games_cache = (time.monotonic(), copy.deepcopy(out))
+            self._games_cache = (time.monotonic(), stored)
         return out
 
     def list_game_categories(self, game_slug: str, force: bool = False) -> list[dict[str, Any]]:
@@ -1674,11 +1806,14 @@ class StarvellWeb:
             raise StarvellWebError("Пустой slug игры")
         if not force:
             now = time.monotonic()
+            cached_cats: list[dict[str, Any]] | None = None
             with self._lock:
                 cached = self._game_cats_cache.get(slug_key)
                 if cached is not None and (now - cached[0]) < GAMES_CACHE_TTL:
                     self._game_cats_cache.move_to_end(slug_key)
-                    return copy.deepcopy(cached[1])
+                    cached_cats = cached[1]
+            if cached_cats is not None:
+                return copy.deepcopy(cached_cats)
         pp = self._next_data(f"/{game_slug.lstrip('/')}")
         game = pp.get("game") or {}
         cats = pp.get("categories") or game.get("categories") or []
@@ -1693,23 +1828,28 @@ class StarvellWeb:
             }
             for c in cats
         ]
+        stored = copy.deepcopy(out)
         with self._lock:
-            self._lru_put(self._game_cats_cache, slug_key, (time.monotonic(), copy.deepcopy(out)), self._game_cats_cache_max)
+            self._lru_put(self._game_cats_cache, slug_key, (time.monotonic(), stored), self._game_cats_cache_max)
         return out
 
     def get_category_form(self, category_id: int, force: bool = False) -> dict[str, Any]:
         cid = int(category_id)
         if not force:
             now = time.monotonic()
+            cached_cat: dict[str, Any] | None = None
             with self._lock:
                 cached = self._category_cache.get(cid)
                 if cached is not None and (now - cached[0]) < CATEGORY_CACHE_TTL:
                     self._category_cache.move_to_end(cid)
-                    return copy.deepcopy(cached[1])
-                nf_ts = self._category_not_found.get(cid)
-                if nf_ts is not None and (now - nf_ts) < CATEGORY_NOT_FOUND_TTL:
-                    self._category_not_found.move_to_end(cid)
-                    raise StarvellWebError(f"Категория {cid} не найдена (HTTP 404)", status=404)
+                    cached_cat = cached[1]
+                else:
+                    nf_ts = self._category_not_found.get(cid)
+                    if nf_ts is not None and (now - nf_ts) < CATEGORY_NOT_FOUND_TTL:
+                        self._category_not_found.move_to_end(cid)
+                        raise StarvellWebError(f"Категория {cid} не найдена (HTTP 404)", status=404)
+            if cached_cat is not None:
+                return copy.deepcopy(cached_cat)
         try:
             pp = self._next_data(f"/offers/add/{cid}")
         except StarvellWebError as exc:
@@ -1721,8 +1861,9 @@ class StarvellWeb:
         cat = pp.get("category")
         if not cat:
             raise StarvellWebError(f"Категория {cid} не найдена или недоступна", status=404)
+        stored = copy.deepcopy(cat)
         with self._lock:
-            self._lru_put(self._category_cache, cid, (time.monotonic(), copy.deepcopy(cat)), self._category_cache_max)
+            self._lru_put(self._category_cache, cid, (time.monotonic(), stored), self._category_cache_max)
             self._category_not_found.pop(cid, None)
         return copy.deepcopy(cat)
 
@@ -1891,8 +2032,20 @@ class StarvellWeb:
 
         return basic_attrs, numeric_attrs
 
-    def list_my_offers(self, status: str = "ACTIVE") -> list[dict[str, Any]]:
-        data = self._post("/offers/list-my-by-games", {"status": status.upper()})
+    def list_my_offers(self, status: str = "ACTIVE", force: bool = False) -> list[dict[str, Any]]:
+        status_key = status.upper()
+        cached_offers: list[dict[str, Any]] | None = None
+        with self._lock:
+            start_version = self._my_offers_version
+            if not force:
+                now = time.monotonic()
+                cached = self._my_offers_cache.get(status_key)
+                if cached is not None and (now - cached[0]) < MY_OFFERS_CACHE_TTL:
+                    self._my_offers_cache.move_to_end(status_key)
+                    cached_offers = cached[1]
+        if cached_offers is not None:
+            return copy.deepcopy(cached_offers)
+        data = self._post("/offers/list-my-by-games", {"status": status_key})
         if not isinstance(data, dict):
             return []
         offers: list[dict[str, Any]] = []
@@ -1914,8 +2067,8 @@ class StarvellWeb:
                         "publicId": o.get("publicId"),
                         "gameId": gid,
                         "categoryId": cid,
-                        "status": status.upper(),
-                        "isActive": status.upper() == "ACTIVE",
+                        "status": status_key,
+                        "isActive": status_key == "ACTIVE",
                         "autoDelivery": bool(o.get("autoDelivery") or o.get("isAutoDelivery") or False),
                         "instantDelivery": bool(o.get("instantDelivery") or o.get("isInstantDelivery") or False),
                         "price": price_val,
@@ -1924,6 +2077,15 @@ class StarvellWeb:
                         "description": rus.get("description") or "",
                         "raw": o,
                     })
+        stored = copy.deepcopy(offers)
+        with self._lock:
+            if self._my_offers_version == start_version:
+                self._lru_put(
+                    self._my_offers_cache,
+                    status_key,
+                    (time.monotonic(), stored),
+                    self._my_offers_cache_max,
+                )
         return offers
 
     def list_my_offers_detailed(
@@ -1935,6 +2097,7 @@ class StarvellWeb:
         cid = int(category_id)
         norm_statuses = tuple(dict.fromkeys(str(st).upper() for st in statuses))
         cache_key = (cid, tuple(sorted(norm_statuses)))
+        cached_detailed: list[dict[str, Any]] | None = None
         with self._lock:
             start_version = self._detailed_offers_version
             if not force:
@@ -1942,7 +2105,9 @@ class StarvellWeb:
                 cached = self._detailed_offers_cache.get(cache_key)
                 if cached is not None and (now - cached[0]) < DETAILED_OFFERS_CACHE_TTL:
                     self._detailed_offers_cache.move_to_end(cache_key)
-                    return copy.deepcopy(cached[1])
+                    cached_detailed = cached[1]
+        if cached_detailed is not None:
+            return copy.deepcopy(cached_detailed)
 
         has_sub_categories = True
         has_basic_filters = True
@@ -1959,7 +2124,7 @@ class StarvellWeb:
         results: list[dict[str, Any]] = []
         seen_pids: set[str] = set()
         for st in norm_statuses:
-            batch = self.list_my_offers(st)
+            batch = self.list_my_offers(st, force=force)
             for o in batch:
                 if _coerce_int_or_none(o.get("categoryId")) != cid:
                     continue
@@ -2003,7 +2168,7 @@ class StarvellWeb:
                 )
                 if need_detail:
                     try:
-                        detail = self.get_offer(pid)
+                        detail = self.get_offer(pid, force=force)
                     except StarvellWebError as exc:
                         if exc.http_status == 404 or exc.status == 404 or exc.code == StarvellErrorCode.NOT_FOUND:
                             detail = None
@@ -2033,15 +2198,16 @@ class StarvellWeb:
 
                 results.append(item)
 
+        stored = copy.deepcopy(results)
         with self._lock:
             if self._detailed_offers_version == start_version:
                 self._lru_put(
                     self._detailed_offers_cache,
                     cache_key,
-                    (time.monotonic(), copy.deepcopy(results)),
+                    (time.monotonic(), stored),
                     self._detailed_offers_cache_max,
                 )
-        return copy.deepcopy(results)
+        return results
 
     def list_category_offers(
         self,
@@ -2425,7 +2591,7 @@ class StarvellWeb:
                     return {}
         try:
             res = self._post(f"/offers/{pid}/partial-update", payload)
-            self.invalidate_offers_cache(cid)
+            self.invalidate_offers_cache(cid, public_id=pid)
             return res
         except StarvellWebError as exc:
             if not has_price:
@@ -2440,7 +2606,7 @@ class StarvellWeb:
                 raise
             payload["price"] = retry_price
             res = self._post(f"/offers/{pid}/partial-update", payload)
-            self.invalidate_offers_cache(cid)
+            self.invalidate_offers_cache(cid, public_id=pid)
             return res
 
     def delete_offer(self, public_id: str) -> Any:
@@ -2451,5 +2617,5 @@ class StarvellWeb:
             referer=f"{self.base_url}/account/lots",
             send_json_body=False,
         )
-        self.invalidate_offers_cache()
+        self.invalidate_offers_cache(public_id=pid)
         return res

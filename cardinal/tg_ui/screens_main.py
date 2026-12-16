@@ -435,7 +435,7 @@ class MainScreensMixin:
                 ("Баланс", data["bal_str"], "#22C55E"),
                 ("Модули", data["modules_str"]),
             ),
-            footer_text=f"Starvell Cardinal v{STARVELL_VERSION} · {time.strftime('%H:%M:%S')}",
+            footer_text=f"Starvell Cardinal v{STARVELL_VERSION} · {time.strftime('%H:%M')}",
             bg_theme="cardinal",
         )
         caption_html = data["caption_html"]
@@ -1045,11 +1045,27 @@ class MainScreensMixin:
             return True
 
         if data in ("sc:sys", "sc:profile"):
-            self._send_profile_card(cid, refresh=False, msg=call.message, msg_id=mid, call_id=call.id)
+            self._submit_ui_task(
+                cid,
+                "profile",
+                lambda: self._send_profile_card(cid, refresh=False, msg=call.message, msg_id=mid),
+                call_id=call.id,
+                answer_text="⏳ Загружаю профиль…",
+                msg=call.message,
+                msg_id=mid,
+            )
             return True
 
         if data in ("sc:sys:r", "sc:profile:r"):
-            self._send_profile_card(cid, refresh=True, msg=call.message, msg_id=mid, call_id=call.id)
+            self._submit_ui_task(
+                cid,
+                "profile:r",
+                lambda: self._send_profile_card(cid, refresh=True, msg=call.message, msg_id=mid),
+                call_id=call.id,
+                answer_text="⏳ Обновляю профиль…",
+                msg=call.message,
+                msg_id=mid,
+            )
             return True
 
         if data.startswith("sc:cancel:"):

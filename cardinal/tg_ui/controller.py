@@ -855,7 +855,13 @@ class StarvellTGControl(
         if name == "auto":
             return self.auto_text_and_kb()
         if name == "upd":
-            return self.update_text_and_kb()
+            cached_upd = getattr(self, "_last_update_check", None)
+            upd_info = (
+                cached_upd[1]
+                if isinstance(cached_upd, tuple) and len(cached_upd) >= 2 and isinstance(cached_upd[1], dict)
+                else None
+            )
+            return self.update_text_and_kb(upd_info)
         if name == "orders":
             return self.orders_text_and_kb()
         if name == "rev":
@@ -1138,15 +1144,16 @@ class StarvellTGControl(
                     if now - last_on >= 75:
                         try:
                             web_client = self.cardinal.web
-                            http_lock = getattr(web_client, "_http_lock", None)
-                            if http_lock is not None:
-                                with http_lock:
-                                    resp = web_client.http.get("https://starvell.com/account/lots", timeout=15)
-                            else:
-                                resp = web_client.http.get("https://starvell.com/account/lots", timeout=15)
-                            final_url = str(getattr(resp, "url", "") or "")
-                            if getattr(resp, "status_code", 200) < 400 and not _is_login_redirect_url(final_url):
-                                self.store.set("last_online_ts", str(now))
+                            resp = web_client.http.get("https://starvell.com/account/lots", timeout=5)
+                            try:
+                                final_url = str(getattr(resp, "url", "") or "")
+                                if getattr(resp, "status_code", 200) < 400 and not _is_login_redirect_url(final_url):
+                                    self.store.set("last_online_ts", str(now))
+                            finally:
+                                try:
+                                    resp.close()
+                                except Exception:
+                                    pass
                         except Exception as exc:
                             log.debug("eternal_online ping: %s", exc)
             except Exception as exc:

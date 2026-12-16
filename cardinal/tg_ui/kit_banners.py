@@ -6,6 +6,7 @@ import io
 import logging
 import math
 import os
+from collections import OrderedDict
 import re
 from typing import Any, Sequence
 
@@ -90,6 +91,10 @@ from cardinal.tg_ui.kit_fonts import (  # noqa: F401
 )
 
 log = logging.getLogger("starvell.ui_kit")
+
+_DASHBOARD_CARD_CACHE_MAX = 24
+_DASHBOARD_CARD_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+
 
 def _render_frosted_dashboard_card(
     *,
@@ -272,7 +277,7 @@ def _render_frosted_dashboard_card(
     out_rgb = canvas.convert("RGB")
     canvas.close()
     buf = io.BytesIO()
-    out_rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
+    out_rgb.save(buf, format="JPEG", quality=88, subsampling=0)
     out_rgb.close()
     return buf.getvalue()
 
@@ -531,7 +536,7 @@ def render_section_banner(
     out_rgb = canvas.convert("RGB")
     canvas.close()
     buf = io.BytesIO()
-    out_rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
+    out_rgb.save(buf, format="JPEG", quality=88, subsampling=0)
     out_rgb.close()
     png_bytes = buf.getvalue()
     with _CACHE_LOCK:
@@ -904,7 +909,7 @@ def render_profile_banner(
         out_rgb = canvas.convert("RGB")
         to_close.append(out_rgb)
         buf = io.BytesIO()
-        out_rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
+        out_rgb.save(buf, format="JPEG", quality=88, subsampling=0)
         out_bytes = buf.getvalue()
     except Exception as exc:
         log.debug("render_profile_banner failed: %s", exc)
@@ -941,6 +946,31 @@ def render_dashboard_card(
     subtitle: str = "",
 ) -> bytes | None:
     """Рендерит 1280x720 Retina Luxury / OLED PNG-карточку. Возвращает None при отсутствии Pillow."""
+    table_rows_key = tuple(tuple(str(c) for c in r) for r in (table_rows or ()))
+    kv_rows_key = tuple(tuple(str(c) for c in r) for r in (kv_rows or ()))
+    headers_key = tuple(str(h) for h in (table_headers or ()))
+    cache_key = (
+        str(bg_theme or ""),
+        str(title or ""),
+        str(subtitle or ""),
+        str(badge_text or ""),
+        str(badge_color or ""),
+        str(alert_title or ""),
+        str(alert_body or ""),
+        str(alert_color or ""),
+        str(table_title or ""),
+        headers_key,
+        table_rows_key,
+        str(kv_title or ""),
+        kv_rows_key,
+        str(footer_text or ""),
+    )
+    with _CACHE_LOCK:
+        cached_card = _DASHBOARD_CARD_CACHE.get(cache_key)
+        if cached_card is not None:
+            _DASHBOARD_CARD_CACHE.move_to_end(cache_key)
+            return cached_card
+
     try:
         from PIL import Image, ImageDraw
     except Exception:
@@ -1005,6 +1035,11 @@ def render_dashboard_card(
                 clean_footer=clean_footer,
             )
             if frosted_bytes is not None:
+                with _CACHE_LOCK:
+                    _DASHBOARD_CARD_CACHE[cache_key] = frosted_bytes
+                    _DASHBOARD_CARD_CACHE.move_to_end(cache_key)
+                    while len(_DASHBOARD_CARD_CACHE) > _DASHBOARD_CARD_CACHE_MAX:
+                        _DASHBOARD_CARD_CACHE.popitem(last=False)
                 return frosted_bytes
         except Exception as exc:
             log.warning("frosted render fallback to OLED (%s): %s", bg_theme, exc)
@@ -1194,7 +1229,13 @@ def render_dashboard_card(
         img.close()
         img = out_img
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)
+    img.save(buf, format="JPEG", quality=88, subsampling=0)
     img.close()
-    return buf.getvalue()
+    card_bytes = buf.getvalue()
+    with _CACHE_LOCK:
+        _DASHBOARD_CARD_CACHE[cache_key] = card_bytes
+        _DASHBOARD_CARD_CACHE.move_to_end(cache_key)
+        while len(_DASHBOARD_CARD_CACHE) > _DASHBOARD_CARD_CACHE_MAX:
+            _DASHBOARD_CARD_CACHE.popitem(last=False)
+    return card_bytes
 

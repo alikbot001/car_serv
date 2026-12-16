@@ -7,12 +7,14 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 import functools
 import logging
 import math
 import sys
 import threading
+import time
 import types
 from dataclasses import dataclass, field
 from typing import Any
@@ -707,7 +709,11 @@ class StarvellTelegram:
         self._registered_msg_keys: set[tuple[Any, ...]] = set()
         self._registered_cbq_keys: set[tuple[Any, ...]] = set()
         self._state_lock = threading.Lock()
-        self.user_states: dict[int, dict[int, dict[str, Any]]] = {}
+        self._state_ttl: float = 3600.0
+        self._state_max_size: int = 256
+        self.user_states: OrderedDict[int, OrderedDict[int, dict[str, Any]]] = OrderedDict()
+        self._state_index: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._polling_lock = threading.Lock()
         self._polling_stop = threading.Event()
         self._polling_thread: threading.Thread | None = None
         self.enabled = False
@@ -724,7 +730,21 @@ class StarvellTelegram:
                     )
                     self.bot = DummyBot()
                 else:
-                    self.bot = telebot.TeleBot(self.token, parse_mode="HTML", num_threads=6)
+                    try:
+                        apihelper = getattr(telebot, "apihelper", None)
+                        if apihelper is not None:
+                            apihelper.CONNECT_TIMEOUT = 5
+                            apihelper.READ_TIMEOUT = 15
+                            apihelper.SESSION_TIME_TO_LIVE = 300
+                            sess = getattr(apihelper, "SESSION", None)
+                            if sess is not None and hasattr(sess, "mount"):
+                                from requests.adapters import HTTPAdapter
+                                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+                                sess.mount("https://", adapter)
+                                sess.mount("http://", adapter)
+                    except Exception as exc:
+                        log.debug("не удалось настроить telebot.apihelper: %s", exc)
+                    self.bot = telebot.TeleBot(self.token, parse_mode="HTML", num_threads=12)
                     self.enabled = True
             except Exception as exc:
                 log.error("не удалось инициализировать Telegram-бота: %s", exc)
@@ -733,30 +753,79 @@ class StarvellTelegram:
             self.bot = DummyBot()
 
     # ------------------------------------------------- FunPay-совместимые FSM
+    def _prune_states_locked(self, now: float) -> None:
+        ttl = float(getattr(self, "_state_ttl", 3600.0))
+        max_size = int(getattr(self, "_state_max_size", 256))
+        while self._state_index:
+            (cid, uid), ts = next(iter(self._state_index.items()))
+            if (now - ts) > ttl or len(self._state_index) > max_size:
+                self._state_index.popitem(last=False)
+                chat_states = self.user_states.get(cid)
+                if chat_states is not None:
+                    chat_states.pop(uid, None)
+                    if not chat_states:
+                        self.user_states.pop(cid, None)
+            else:
+                break
+        while len(self.user_states) > max_size:
+            evicted_cid, _ = self.user_states.popitem(last=False)
+            for k in [k for k in self._state_index if k[0] == evicted_cid]:
+                self._state_index.pop(k, None)
+
     def set_state(self, chat_id: int, message_id: int | None, user_id: int, state: Any, data: dict | None = None) -> None:
+        now = time.monotonic()
+        cid = int(chat_id)
+        uid = int(user_id)
         with self._state_lock:
-            chat_states = self.user_states.setdefault(int(chat_id), {})
-            chat_states[int(user_id)] = {
+            chat_states = self.user_states.get(cid)
+            if chat_states is None:
+                chat_states = OrderedDict()
+                self.user_states[cid] = chat_states
+            else:
+                self.user_states.move_to_end(cid)
+            chat_states[uid] = {
                 "state": state,
                 "id": message_id,
                 "data": dict(data) if data is not None else {},
+                "_ts": now,
             }
+            if isinstance(chat_states, OrderedDict):
+                chat_states.move_to_end(uid)
+            self._state_index[(cid, uid)] = now
+            self._state_index.move_to_end((cid, uid))
+            self._prune_states_locked(now)
 
     def get_state(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        now = time.monotonic()
+        cid = int(chat_id)
+        uid = int(user_id)
         with self._state_lock:
-            st = self.user_states.get(int(chat_id), {}).get(int(user_id))
-            return dict(st) if st is not None else None
+            chat_states = self.user_states.get(cid)
+            st = chat_states.get(uid) if chat_states is not None else None
+            if st is None:
+                return None
+            ts = st.get("_ts")
+            if ts is not None and (now - float(ts)) > float(getattr(self, "_state_ttl", 3600.0)):
+                chat_states.pop(uid, None)
+                if not chat_states:
+                    self.user_states.pop(cid, None)
+                self._state_index.pop((cid, uid), None)
+                return None
+            return {k: v for k, v in st.items() if k != "_ts"}
 
     def clear_state(self, chat_id: int, user_id: int, del_msg: bool = False) -> int | None:
         msg_id: int | None = None
+        cid = int(chat_id)
+        uid = int(user_id)
         with self._state_lock:
-            chat_states = self.user_states.get(int(chat_id))
-            if chat_states and int(user_id) in chat_states:
-                st = chat_states.pop(int(user_id), None)
+            self._state_index.pop((cid, uid), None)
+            chat_states = self.user_states.get(cid)
+            if chat_states and uid in chat_states:
+                st = chat_states.pop(uid, None)
                 if st:
                     msg_id = st.get("id")
                 if not chat_states:
-                    self.user_states.pop(int(chat_id), None)
+                    self.user_states.pop(cid, None)
         if del_msg and msg_id is not None and self.enabled:
             try:
                 self.bot.delete_message(int(chat_id), msg_id)
@@ -833,26 +902,34 @@ class StarvellTelegram:
     def start_polling_background(self):
         if not self.enabled:
             return
-        self._polling_stop.clear()
+        with self._polling_lock:
+            if self._polling_thread is not None and self._polling_thread.is_alive():
+                return
+            self._polling_stop.clear()
 
-        def _supervised_poll() -> None:
-            backoff = 2.0
-            while not self._polling_stop.is_set():
-                try:
-                    self.bot.infinity_polling(skip_pending=True)
-                    if self._polling_stop.is_set():
-                        break
-                    backoff = 2.0
-                except Exception as exc:
-                    if self._polling_stop.is_set():
-                        break
-                    log.error("Telegram polling error (retry in %.0fs): %s", backoff, exc)
-                    self._polling_stop.wait(backoff)
-                    backoff = min(30.0, backoff * 2.0)
+            def _supervised_poll() -> None:
+                backoff = 2.0
+                while not self._polling_stop.is_set():
+                    try:
+                        self.bot.infinity_polling(
+                            skip_pending=True,
+                            timeout=10,
+                            long_polling_timeout=15,
+                            allowed_updates=["message", "callback_query"],
+                        )
+                        if self._polling_stop.is_set():
+                            break
+                        backoff = 2.0
+                    except Exception as exc:
+                        if self._polling_stop.is_set():
+                            break
+                        log.error("Telegram polling error (retry in %.0fs): %s", backoff, exc)
+                        self._polling_stop.wait(backoff)
+                        backoff = min(30.0, backoff * 2.0)
 
-        t = threading.Thread(target=_supervised_poll, name="sv-tg-polling", daemon=True)
-        self._polling_thread = t
-        t.start()
+            t = threading.Thread(target=_supervised_poll, name="sv-tg-polling", daemon=True)
+            self._polling_thread = t
+            t.start()
 
     def stop_polling(self) -> None:
         self._polling_stop.set()

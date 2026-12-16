@@ -10,6 +10,7 @@ import os
 import py_compile
 import shutil
 import tempfile
+from collections import OrderedDict
 import threading
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,10 @@ from cardinal.tg_ui.kit import (
 )
 
 log = logging.getLogger("starvell.tg_ui.plugins")
+
+_PLUGIN_META_CACHE_LOCK = threading.RLock()
+_PLUGIN_META_CACHE_MAX = 128
+_PLUGIN_META_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
 
 
 class PluginsScreensMixin:
@@ -141,30 +146,52 @@ class PluginsScreensMixin:
                 if val is not None:
                     meta[k] = val
         elif target_path is not None:
+            cache_key: tuple[str, int, int] | None = None
             try:
-                src_text = target_path.read_text(encoding="utf-8-sig", errors="ignore")
-                tree = ast.parse(src_text)
-                _meta_keys = ("NAME", "VERSION", "DESCRIPTION", "CREDITS", "UUID", "COMMANDS")
-                for node in tree.body:
-                    if isinstance(node, ast.Assign):
-                        for t in node.targets:
-                            if isinstance(t, ast.Name) and t.id in _meta_keys:
+                st = target_path.stat()
+                cache_key = (str(target_path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                cache_key = None
+            cached_meta: dict[str, Any] | None = None
+            if cache_key is not None:
+                with _PLUGIN_META_CACHE_LOCK:
+                    hit = _PLUGIN_META_CACHE.get(cache_key)
+                    if hit is not None:
+                        _PLUGIN_META_CACHE.move_to_end(cache_key)
+                        cached_meta = dict(hit)
+            if cached_meta is not None:
+                meta = cached_meta
+            else:
+                try:
+                    src_text = target_path.read_text(encoding="utf-8-sig", errors="ignore")
+                    tree = ast.parse(src_text)
+                    _meta_keys = ("NAME", "VERSION", "DESCRIPTION", "CREDITS", "UUID", "COMMANDS")
+                    for node in tree.body:
+                        if isinstance(node, ast.Assign):
+                            for t in node.targets:
+                                if isinstance(t, ast.Name) and t.id in _meta_keys:
+                                    try:
+                                        meta[t.id] = ast.literal_eval(node.value)
+                                    except Exception:
+                                        pass
+                        elif isinstance(node, ast.AnnAssign):
+                            if (
+                                isinstance(node.target, ast.Name)
+                                and node.target.id in _meta_keys
+                                and node.value is not None
+                            ):
                                 try:
-                                    meta[t.id] = ast.literal_eval(node.value)
+                                    meta[node.target.id] = ast.literal_eval(node.value)
                                 except Exception:
                                     pass
-                    elif isinstance(node, ast.AnnAssign):
-                        if (
-                            isinstance(node.target, ast.Name)
-                            and node.target.id in _meta_keys
-                            and node.value is not None
-                        ):
-                            try:
-                                meta[node.target.id] = ast.literal_eval(node.value)
-                            except Exception:
-                                pass
-            except Exception:
-                pass
+                except Exception:
+                    pass
+                if cache_key is not None:
+                    with _PLUGIN_META_CACHE_LOCK:
+                        _PLUGIN_META_CACHE[cache_key] = dict(meta)
+                        _PLUGIN_META_CACHE.move_to_end(cache_key)
+                        while len(_PLUGIN_META_CACHE) > _PLUGIN_META_CACHE_MAX:
+                            _PLUGIN_META_CACHE.popitem(last=False)
 
         plugin_uuid = str(meta.get("UUID") or "")
         commands = self._extract_plugin_commands(

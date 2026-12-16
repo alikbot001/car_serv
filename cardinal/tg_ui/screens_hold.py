@@ -592,21 +592,54 @@ class HoldScreensMixin:
 
             self._guard_message_handler("hold_calc", msg, _run, clear_state_on_error=True)
 
+    def _is_hold_cache_warm(self) -> bool:
+        cardinal = getattr(self, "cardinal", None)
+        if cardinal is None or getattr(cardinal, "web", None) is None:
+            return True
+        cache_lock = getattr(cardinal, "_cache_lock", None)
+        if cache_lock is not None:
+            with cache_lock:
+                cached = getattr(cardinal, "_hold_schedule_cache", None)
+        else:
+            cached = getattr(cardinal, "_hold_schedule_cache", None)
+        if not isinstance(cached, tuple) or len(cached) < 3:
+            return False
+        try:
+            cached_ts, stored_ttl = float(cached[0]), float(cached[1])
+        except (TypeError, ValueError):
+            return False
+        return (time.monotonic() - cached_ts) < stored_ttl
+
     def _handle_hold_cb(self, call: Any, data: str, cid: int, mid: int, uid: int) -> bool:
         if data == "sc:hold:calc":
             self._set_state(cid, "hold_calc", uid)
-            text, kb = self.hold_calc_prompt_text_and_kb()
-            self._send_section_card(
-                cid,
-                text,
-                kb,
-                bg_theme="accounts",
-                title="Расчёт вывода",
-                badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
-                msg=call.message,
-                msg_id=mid,
-                call_id=call.id,
-            )
+
+            def _render_hold_calc(ans_call_id: str | None = None) -> None:
+                text, kb = self.hold_calc_prompt_text_and_kb()
+                self._send_section_card(
+                    cid,
+                    text,
+                    kb,
+                    bg_theme="accounts",
+                    title="Расчёт вывода",
+                    badge_text=str(getattr(self.cardinal, "username", "") or f"v{STARVELL_VERSION}"),
+                    msg=call.message,
+                    msg_id=mid,
+                    call_id=ans_call_id,
+                )
+
+            if self._is_hold_cache_warm():
+                _render_hold_calc(call.id)
+            else:
+                self._submit_ui_task(
+                    cid,
+                    "hold:calc",
+                    _render_hold_calc,
+                    call_id=call.id,
+                    answer_text="⏳ Загружаю данные холда…",
+                    msg=call.message,
+                    msg_id=mid,
+                )
             return True
 
         if data.startswith("sc:hold:r:"):
@@ -614,8 +647,16 @@ class HoldScreensMixin:
                 page = int(data.split(":", 3)[3])
             except (IndexError, ValueError):
                 page = 0
-            self._send_hold_list_card(
-                cid, page=page, refresh=True, message_id=mid, source_msg=call.message, call_id=call.id
+            self._submit_ui_task(
+                cid,
+                f"hold:r:{page}",
+                lambda: self._send_hold_list_card(
+                    cid, page=page, refresh=True, message_id=mid, source_msg=call.message
+                ),
+                call_id=call.id,
+                answer_text="⏳ Обновляю холд…",
+                msg=call.message,
+                msg_id=mid,
             )
             return True
 
@@ -624,9 +665,22 @@ class HoldScreensMixin:
                 page = int(data.split(":", 2)[2])
             except (IndexError, ValueError):
                 page = 0
-            self._send_hold_list_card(
-                cid, page=page, refresh=False, message_id=mid, source_msg=call.message, call_id=call.id
-            )
+            if self._is_hold_cache_warm():
+                self._send_hold_list_card(
+                    cid, page=page, refresh=False, message_id=mid, source_msg=call.message, call_id=call.id
+                )
+            else:
+                self._submit_ui_task(
+                    cid,
+                    f"hold:{page}",
+                    lambda: self._send_hold_list_card(
+                        cid, page=page, refresh=False, message_id=mid, source_msg=call.message
+                    ),
+                    call_id=call.id,
+                    answer_text="⏳ Загружаю холд…",
+                    msg=call.message,
+                    msg_id=mid,
+                )
             return True
 
         return False

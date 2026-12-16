@@ -136,6 +136,7 @@ _CACHE_LOCK = threading.RLock()
 _FONT_PATH_CACHE: dict[bool, str | None] = {}
 _FONT_OBJ_CACHE: dict[tuple[int, bool], Any] = {}
 _FONT_CMAP_CACHE: dict[str, frozenset[int] | None] = {}
+_ACTIVE_FONT_CP_CACHE: dict[bool | None, frozenset[int] | None] = {}
 _BTN_SUBCLASS_CACHE: dict[type, type] = {}
 
 _MULTI_SPACE_RE = re.compile(r"  +")
@@ -148,7 +149,7 @@ _BLADE_MASK_CACHE_MAX = 8
 _BLADE_MASK_CACHE: OrderedDict[tuple[int, int, int, int], tuple[Any, Any, Any]] = OrderedDict()
 _BLADE_BASE_CACHE_MAX = 12
 _BLADE_BASE_CACHE: OrderedDict[tuple[str, int, int, int, int, int], Any] = OrderedDict()
-_SECTION_BANNER_CACHE_MAX = 24
+_SECTION_BANNER_CACHE_MAX = 64
 _SECTION_BANNER_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 _PROFILE_BANNER_CACHE_MAX = 16
 _PROFILE_BANNER_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
@@ -374,29 +375,35 @@ def _read_ttf_cmap(font_path: str) -> frozenset[int] | None:
 
 def _get_active_font_codepoints(bold: bool | None = None) -> frozenset[int] | None:
     """Возвращает множество codepoints, гарантированно поддерживаемых активным шрифтом Pillow."""
+    key: bool | None = None if bold is None else bool(bold)
+    with _CACHE_LOCK:
+        if key in _ACTIVE_FONT_CP_CACHE:
+            return _ACTIVE_FONT_CP_CACHE[key]
     paths: list[str] = []
-    if bold is None:
+    if key is None:
         for b in (True, False):
             p = _find_font_path(b)
             if p and p not in paths:
                 paths.append(p)
     else:
-        p = _find_font_path(bold)
+        p = _find_font_path(key)
         if p:
             paths.append(p)
-    if not paths:
-        return None
-    sets: list[frozenset[int]] = []
-    for p in paths:
-        cps = _read_ttf_cmap(p)
-        if cps:
-            sets.append(cps)
-    if not sets:
-        return None
-    common = sets[0]
-    for s in sets[1:]:
-        common = common & s
-    return common
+    result: frozenset[int] | None = None
+    if paths:
+        sets: list[frozenset[int]] = []
+        for p in paths:
+            cps = _read_ttf_cmap(p)
+            if cps:
+                sets.append(cps)
+        if sets:
+            common = sets[0]
+            for s in sets[1:]:
+                common = common & s
+            result = common
+    with _CACHE_LOCK:
+        _ACTIVE_FONT_CP_CACHE[key] = result
+    return result
 
 
 def _sanitize_for_font(text: str, *, bold: bool | None = None) -> str:

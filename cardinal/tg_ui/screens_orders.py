@@ -273,18 +273,21 @@ class OrdersScreensMixin:
                 except Exception as exc:
                     log.debug("%s fallback err: %s", log_tag, exc)
 
-    def chats_text_and_kb(self, page: int = 0, refresh: bool = False) -> tuple[str, Any]:
+    def chats_text_and_kb(self, page: int = 0, refresh: bool = False, fetch: bool = True) -> tuple[str, Any]:
         from telebot.types import InlineKeyboardMarkup
 
-        try:
-            scanned = self._scan_chats(limit=50, ttl=0.0 if refresh else 15.0)
-            with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
-                self._chats_cache = list(scanned)
-        except Exception as exc:
-            log.warning("scan_chats err: %s", exc)
-            if refresh:
+        with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+            need_scan = refresh or fetch or not self._chats_cache
+        if need_scan:
+            try:
+                scanned = self._scan_chats(limit=50, ttl=0.0 if refresh else 15.0)
                 with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
-                    self._chats_cache = []
+                    self._chats_cache = list(scanned)
+            except Exception as exc:
+                log.warning("scan_chats err: %s", exc)
+                if refresh:
+                    with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
+                        self._chats_cache = []
 
         with (getattr(self, "_cache_lock", None) or _FALLBACK_CACHE_LOCK):
             chats = list(self._chats_cache)
@@ -568,7 +571,7 @@ class OrdersScreensMixin:
                 page = int(data.split(":", 3)[3])
             except ValueError:
                 page = 0
-            text, kb = self.chats_text_and_kb(page=page, refresh=False)
+            text, kb = self.chats_text_and_kb(page=page, refresh=False, fetch=False)
             self._send_section_card(
                 cid,
                 text,
@@ -711,9 +714,20 @@ class OrdersScreensMixin:
             except ValueError:
                 self._safe_answer(call.id, "⚠️ Неверный чат")
                 return True
-            self.safe_answer_cbq(call.id)
-            text, kb = self.chat_view_text_and_kb(sid)
-            self._safe_edit(text, cid, mid, reply_markup=kb, call_id=call.id, msg=call.message)
+
+            def _work_chat_view() -> None:
+                text, kb = self.chat_view_text_and_kb(sid)
+                self._safe_edit(text, cid, mid, reply_markup=kb, msg=call.message)
+
+            self._submit_ui_task(
+                cid,
+                f"ch:{sid}",
+                _work_chat_view,
+                call_id=call.id,
+                answer_text="⏳ Загружаю чат…",
+                msg=call.message,
+                msg_id=mid,
+            )
             return True
 
         if data.startswith("sc:cread:"):
@@ -726,8 +740,15 @@ class OrdersScreensMixin:
             if not chat_id:
                 self._safe_answer(call.id, "⚠️ Чат не найден")
                 return True
-            self.cardinal.api.read_chat(chat_id)
-            self._safe_answer(call.id, "✅ Прочитано")
+            self._submit_ui_task(
+                cid,
+                f"cread:{sid}",
+                lambda: self.cardinal.api.read_chat(chat_id),
+                call_id=call.id,
+                answer_text="✅ Прочитано",
+                msg=call.message,
+                msg_id=None,
+            )
             return True
 
         if data.startswith("sc:cr:"):
